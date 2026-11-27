@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}{{ p.name }}{% endblock %}
+{% block body %}
+<div style="display:flex;gap:20px;align-items:center;margin-bottom:10px">
+  {% if p.photo %}<img src="/archive/file/{{ p.photo|urlencode }}" alt="" style="width:96px;height:96px;border-radius:50%;object-fit:cover">{% endif %}
+  <div><h1>{{ p.name }}</h1>{% if p.born %}<p class="sub">Born {{ p.born }}</p>{% endif %}</div>
+</div>
+<div class="card">
+<table class="hist">
+  <tr><th>Title</th><th>Role</th><th class="wide">Dub</th></tr>
+  {% for x in roles %}
+  <tr>
+    <td><a href="/archive/{{ x.ref_id }}">{{ x.title_sq or x.title_en }}</a> <span class="muted">({{ x.year }}){% if x.title_kind == 'series' %} · series{% endif %}</span></td>
+    <td>{{ x.role or ('crew' if x.kind == 'crew' else '') }}</td>
+    <td class="wide">{{ x.studio or '' }}{% if x.studio_source == 'cast' %}?{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% endblock %}

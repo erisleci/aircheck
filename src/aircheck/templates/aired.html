@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Aired{% endblock %}
+{% block body %}
+<style>
+.filters { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; font-size: 14px; }
+.filters a.on { color: var(--ink); font-weight: 600; }
+td.when { white-space: nowrap; }
+</style>
+<h1>Aired</h1>
+<p class="sub">Every animated film and show from before {{ cutoff }} that our channels have aired, from the guide's history{% if since %} (it starts {{ when(since) }}){% endif %}.
+  A film counts by its TMDB year; a show by its first air year.</p>
+<div class="filters">
+  <span><a class="{{ 'on' if not kind }}" href="?sort={{ sort }}">All</a> ·
+    <a class="{{ 'on' if kind == 'film' }}" href="?kind=film&sort={{ sort }}">Films</a> ·
+    <a class="{{ 'on' if kind == 'show' }}" href="?kind=show&sort={{ sort }}">Shows</a></span>
+  <span>Sort: <a class="{{ 'on' if sort == 'last' }}" href="?kind={{ kind }}&sort=last">aired lately</a> ·
+    <a class="{{ 'on' if sort == 'quiet' }}" href="?kind={{ kind }}&sort=quiet">not aired for longest</a> ·
+    <a class="{{ 'on' if sort == 'most' }}" href="?kind={{ kind }}&sort=most">aired most</a></span>
+</div>
+<div class="card">
+<table class="hist">
+  <tr><th>Title</th><th class="wide">Kind</th><th>Last aired</th><th class="wide">Next</th><th class="r">Airings</th><th class="wide">Channels</th></tr>
+{% for a in items %}
+  <tr>
+    <td>{% if a.link %}<a href="{{ a.link }}">{{ a.name }}</a>{% else %}{{ a.name }}{% endif %}
+      {% if a.en and a.en|lower != a.name|lower %}<span class="muted">· {{ a.en }}</span>{% endif %}
+      {% if a.year %}<span class="muted">({{ a.year }})</span>{% endif %}
+      {% if a.tmdb_id %}<a class="small" href="https://www.themoviedb.org/{{ 'tv' if a.kind == 'show' else 'movie' }}/{{ a.tmdb_id }}" target="_blank" rel="noopener">TMDB ↗</a>{% endif %}
+      {% if a.state %}<span class="chip">{{ a.state }}</span>{% endif %}</td>
+    <td class="wide small muted">{{ a.kind }}</td>
+    <td class="when">{% if a.last %}{{ when(a.last) }} <span class="small muted">{{ ch(a.last_channel) }}{% set d = ((now - a.last) // 86400) | int %}{% if d >= 1 %}, {{ d }} day{{ 's' if d != 1 }} ago{% endif %}</span>{% else %}<span class="muted">not yet</span>{% endif %}</td>
+    <td class="when wide">{% if a.next %}{{ when(a.next) }} <span class="small muted">{{ ch(a.next_channel) }}</span>{% endif %}</td>
+    <td class="r num">{{ a.count }}</td>
+    <td class="wide small muted">{% for c in a.channels %}{{ ch(c) }}{{ ', ' if not loop.last }}{% endfor %}</td>
+  </tr>
+{% else %}
+  <tr><td colspan="6" class="empty">Nothing yet.</td></tr>
+{% endfor %}
+</table>
+</div>
+{% endblock %}

@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Episodes{% endblock %}
+{% block body %}
+<h1>Episodes to identify</h1>
+<p class="sub">Recordings of the shows you follow whose episode the guide didn't name, and whose audio doesn't match one we have.
+  Pick the episode from the frames, and the file moves into the show. Recordings of an episode you name are recognised by their audio from then on.</p>
+<div class="card list">
+{% for it in items %}{% set c = it.c %}
+  <div class="row">
+    {% if c.poster_url %}<img class="poster" src="{{ c.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
+    <div class="grow">
+      <div class="title">{{ it.name }}</div>
+      <div class="small muted">{% if it.rec %}{{ it.rec.channel }}, {{ when(it.rec.start) }} · {% endif %}{{ c.duration_s | duration }} recorded</div>
+    </div>
+    <div class="actions"><a class="btn primary" href="/episodes/{{ c.id }}">Identify</a></div>
+  </div>
+{% else %}
+  <div class="empty">Nothing waiting.</div>
+{% endfor %}
+</div>
+{% endblock %}

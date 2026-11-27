@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}{{ name }}{% endblock %}
+{% block body %}
+<div class="row" style="display:flex;gap:20px;flex-wrap:wrap">
+  {% if t and t.poster_url %}<img class="poster big" src="{{ t.poster_url }}" alt="">{% endif %}
+  <div class="grow" style="flex:1;min-width:260px">
+    <h1>{{ name }}{% if t and t.year %} <span class="muted">({{ t.year }})</span>{% endif %}</h1>
+    {% if t %}<p class="sub">{{ t.title_en or '' }}{% if t.original_title and t.original_title != t.title_en %} · {{ t.original_title }}{% endif %}</p>
+    {% else %}<p class="sub">Not matched to a film yet. It sits in unsorted.</p>{% endif %}
+    {% if pending %}<div class="msg">A change to this copy is waiting to run ({{ pending.type }}, {{ pending.status }}).</div>{% endif %}
+    <div class="card" style="padding:14px">
+    <dl class="facts">
+      <dt>Dub</dt><dd>{{ c.dub_label }}</dd>
+      <dt>Health</dt><dd><span class="h-{{ c.health }}">{{ c.health }}</span>{% for n in notes %} · {{ n }}{% endfor %}</dd>
+      <dt>Audio</dt><dd>{{ c.audio_lang or 'not checked' }}{% if lang %} · language check: {{ lang.verdict }}{% endif %}</dd>
+      <dt>Video</dt><dd>{% if c.width %}{{ c.width }}×{{ c.height }}{% endif %} · {{ c.duration_s | duration }} · {{ c.size_bytes | size }}</dd>
+      <dt>Source</dt><dd>{{ c.source_kind }}{% if c.source_ref %} · {% if c.source_ref.startswith('http') %}<a href="{{ c.source_ref }}" target="_blank" rel="noopener">{{ c.source_ref }}</a>{% else %}{{ c.source_ref }}{% endif %}{% endif %}</dd>
+      <dt>File</dt><dd class="small">{{ c.path }}{% if not on_disk %} <b class="h-bad">(not on disk)</b>{% endif %}</dd>
+      <dt>Added</dt><dd>{{ when(c.added_at) }}</dd>
+      {% if c.needs_trim %}<dt>Trim</dt><dd>Still has the recording's padding. <a href="/trim/{{ c.id }}">Trim it</a></dd>{% endif %}
+    </dl>
+    </div>
+
+    <h2>Dub label</h2>
+    <form method="post" action="/copies/{{ c.id }}/label" class="actions">
+      <input type="text" name="label" value="{{ '' if c.dub_label == 'unknown' else c.dub_label }}" placeholder="e.g. Jess Discographic">
+      <button class="primary">Save</button>
+    </form>
+    <p class="muted small">The label is part of the file name, so saving renames the file.</p>
+
+    <h2>{% if t %}Wrong film?{% else %}Which film is it?{% endif %}</h2>
+    <p><a class="btn" href="/match/copy/{{ c.id }}">Search TMDB</a></p>
+
+    {% if t %}
+    <h2>Another dub</h2>
+    <form method="post" action="/titles/{{ t.id }}/other-dub" class="actions">
+      <input type="hidden" name="next" value="/copies/{{ c.id }}">
+      {% if other_dub %}
+        <span>Another dub of this film is wanted.</span>
+        <button>Stop wanting one</button>
+      {% else %}
+        <input type="hidden" name="want" value="1">
+        <button>Want another dub of this film</button>
+      {% endif %}
+    </form>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

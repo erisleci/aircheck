@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Live downloads{% endblock %}
+{% block body %}
+<h1>Live downloads</h1>
+<p class="sub">Updates by itself every few seconds.</p>
+<div id="live">{% include "tracker_live.html" %}</div>
+<script>
+(() => {
+  const live = document.getElementById("live");
+  async function tick() {
+    if (document.hidden) return;
+    try {
+      const r = await fetch("/tracker/live", { cache: "no-store" });
+      if (r.ok) live.innerHTML = await r.text();
+    } catch (e) { /* server restarting: try again next tick */ }
+  }
+  setInterval(tick, 4000);
+  document.addEventListener("visibilitychange", tick);
+})();
+</script>
+{% endblock %}

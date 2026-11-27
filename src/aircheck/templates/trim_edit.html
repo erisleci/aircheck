@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}Trim {{ name }}{% endblock %}
+{% macro frames(which, times, pick, centre, step) %}
+  <div class="actions" style="margin:6px 0">
+    <button type="button" onclick="go('{{ which }}', {{ centre - 8 * step }}, {{ step }})">← Earlier</button>
+    <button type="button" onclick="go('{{ which }}', {{ centre + 8 * step }}, {{ step }})">Later →</button>
+    <button type="button" onclick="go('{{ which }}', null, {{ [2, (step / 5) | round(0, 'ceil')] | max }})">Closer look at the pick</button>
+    <button type="button" onclick="go('{{ which }}', null, {{ step * 4 }})">Wider</button>
+    <span class="small muted">a frame every {{ step | int }} s</span>
+  </div>
+  <div class="frames">
+  {% for t in times %}
+    <figure data-which="{{ which }}" data-t="{{ t }}" class="{{ 'on' if (t - pick) | abs < step / 2 }}" onclick="pick(this)">
+      <img src="/copies/{{ c.id }}/frame?t={{ t }}" alt="" loading="lazy">
+      <figcaption>{{ t | clock }}</figcaption>
+    </figure>
+  {% endfor %}
+  </div>
+{% endmacro %}
+{% block body %}
+<style>
+.frames { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
+.frames figure { margin: 0; cursor: pointer; border: 2px solid transparent; border-radius: 4px; background: var(--chip); }
+.frames figure.on { border-color: var(--accent); }
+.frames img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #000; border-radius: 2px; }
+.frames figcaption { font-size: 12px; text-align: center; padding: 2px 0; font-variant-numeric: tabular-nums; }
+.times input { width: 7em; font-variant-numeric: tabular-nums; }
+</style>
+<p class="small"><a href="/trim">← Trim</a></p>
+<h1>{{ name }}{% if c.t_year %} <span class="muted">({{ c.t_year }})</span>{% endif %}</h1>
+<p class="sub">{{ c.duration_s | duration }} recorded ({{ c.duration_s | clock }}).
+  {% if rec %}The guide's slot on {{ rec.channel }} was {{ when(rec.start) }} for {{ (rec.end - rec.start) | span }}, so the {{ what }} should run from about {{ suggested[0] | clock }} to {{ suggested[1] | clock }}; the slot often includes ads, and channels start late.
+  {% else %}No recording is known for this file, so the guesses are the whole file.{% endif %}</p>
+{% if not on_disk %}<div class="msg">The file isn't on disk: {{ c.path }}</div>{% endif %}
+{% if auto and auto.status == 'unsure' %}<div class="msg">Auto-trim wasn't sure: {{ auto.detail }}.{% if auto.start_s is not none or auto.end_s is not none %} Its guess is filled in below; check it.{% endif %}</div>{% endif %}
+{% if job %}<div class="msg">{% if job.status == 'failed' %}The last trim failed: {{ job.last_error }}{% else %}A trim is {{ job.status }} for this copy. Queueing again replaces it.{% endif %}</div>{% endif %}
+
+<form method="post" action="/trim/{{ c.id }}" class="card times" style="padding:12px 14px">
+  <div class="actions">
+    <label>{{ what | capitalize }} starts at <input id="start" name="start" value="{{ start | clock }}" inputmode="numeric"></label>
+    <label>ends at <input id="end" name="end" value="{{ end | clock }}" inputmode="numeric"></label>
+    <span class="small muted" id="keep"></span>
+    <button class="primary">Queue trim</button>
+  </div>
+  <p class="small muted" style="margin:8px 0 0">Click a frame to use its time, or type one (h:mm:ss). The cut starts on the keyframe at or just before the start, so it can begin a second or two early.</p>
+</form>
+
+<h2 id="start-frames">Start</h2>
+<p class="sub">Pick the first frame of the {{ what }}, or of its opening titles.</p>
+{{ frames('start', start_strip, start, sc, ss) }}
+
+<h2 id="end-frames">End</h2>
+<p class="sub">Pick the last frame you want to keep, after the end credits if you want them.</p>
+{{ frames('end', end_strip, end, ec, es) }}
+
+<h2>No trim needed?</h2>
+<form method="post" action="/trim/{{ c.id }}/skip" class="actions">
+  <button>Keep it as it is</button><span class="small muted">Takes it off the trim queue without cutting anything.</span>
+</form>
+
+<script>
+const view = {sc: {{ sc }}, ss: {{ ss }}, ec: {{ ec }}, es: {{ es }}};
+function secs(v) {
+  const p = v.trim().split(':').map(Number);
+  if (!p.length || p.some(isNaN)) return null;
+  return p.reduce((a, x) => a * 60 + x, 0);
+}
+function clock(s) {
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  return h + ':' + String(m).padStart(2, '0') + ':' + String(x).padStart(2, '0');
+}
+function keep() {
+  const a = secs(document.getElementById('start').value), b = secs(document.getElementById('end').value);
+  document.getElementById('keep').textContent = a !== null && b !== null && b > a ? 'keeps ' + Math.round((b - a) / 60) + ' min' : '';
+}
+function pick(fig) {
+  const which = fig.dataset.which;
+  document.querySelectorAll('figure[data-which="' + which + '"]').forEach(f => f.classList.remove('on'));
+  fig.classList.add('on');
+  document.getElementById(which).value = clock(Number(fig.dataset.t));
+  keep();
+}
+function go(which, centre, step) {
+  const k = which === 'start' ? 's' : 'e';
+  if (centre === null) centre = secs(document.getElementById(which).value) ?? view[k + 'c'];
+  view[k + 'c'] = Math.max(0, centre);
+  view[k + 's'] = step;
+  const q = new URLSearchParams({start: document.getElementById('start').value, end: document.getElementById('end').value,
+    sc: view.sc, ss: view.ss, ec: view.ec, es: view.es});
+  location.href = location.pathname + '?' + q + '#' + which + '-frames';
+}
+document.getElementById('start').addEventListener('input', keep);
+document.getElementById('end').addEventListener('input', keep);
+keep();
+</script>
+{% endblock %}

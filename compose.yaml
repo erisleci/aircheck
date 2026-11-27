@@ -1,0 +1,35 @@
+# docker compose up -d
+# Both services use host networking: Jellyfin is discoverable on the LAN,
+# and Aircheck reaches Jellyfin at http://localhost:8096.
+
+services:
+  jellyfin:
+    image: jellyfin/jellyfin
+    container_name: jellyfin
+    network_mode: host
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    group_add:
+      - "${RENDER_GID:-993}" # getent group render | cut -d: -f3
+    devices:
+      - /dev/dri:/dev/dri # Intel QuickSync
+    environment:
+      TZ: ${TZ:-Europe/Tirane}
+    volumes:
+      - /srv/appdata/jellyfin/config:/config
+      - /srv/appdata/jellyfin/cache:/cache
+      # Libraries: /media/movies, /media/unsorted, /media/shows (type TV Shows)
+      - /srv/media:/media:ro
+
+  aircheck:
+    build: .
+    container_name: aircheck
+    network_mode: host
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file: .env
+    volumes:
+      # Same paths inside and out, so paths in the catalog are valid on the host too.
+      - /srv/media:/srv/media
+      - /srv/scratch:/srv/scratch
+      - /srv/appdata/aircheck:/srv/appdata/aircheck

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Jobs{% endblock %}
+{% block body %}
+<h1>Jobs</h1>
+<p class="sub">The app's own jobs. Each queues its next run when it ends; <b>Run now</b> brings that run forward, so the one after comes a full interval later.
+  Jobs run one at a time{% if busy %}: <b>{{ names.get(busy, busy) }}</b> is running now{% endif %}.</p>
+<div class="card list">
+{% for i in items %}{% set c = i.current %}{% set l = i.last %}
+  <div class="row">
+    <div class="grow">
+      <div class="title">{{ i.name }} <span class="small muted">· {{ i.every }}</span></div>
+      <div class="small muted">{{ i.what }}</div>
+      <div class="small" style="margin-top:4px">
+        {% if c and c.status == 'running' %}<b>Running</b> since {{ when(c.started_at) }}{% if i.progress and i.progress.total %} · {{ i.progress.stage }} {{ i.progress.done }}/{{ i.progress.total }}{% endif %}
+        {% elif c %}Next: {% if c.run_after <= now_ts %}<b>now</b>, waiting for the worker{% else %}{{ when(c.run_after) }} <span class="muted">(in {{ (c.run_after - now_ts) | span }})</span>{% endif %}
+        {% else %}<span class="muted">Nothing queued.</span>{% endif %}
+        {% if l %} · Last: {{ when(l.started_at) }}
+          {%- if l.status == 'failed' %} <span class="h-bad">failed</span>{% else %}, took {{ (l.updated_at - l.started_at) | span }}{% endif %}{% endif %}
+      </div>
+      {% set err = (c.last_error if c and c.status == 'queued' else None) or (l.last_error if l and l.status == 'failed' else None) %}
+      {% if err %}<div class="small h-bad" style="margin-top:4px;overflow-wrap:anywhere">{{ err[-300:] }}</div>{% endif %}
+    </div>
+    <div class="actions">
+      {% if c and c.status == 'running' %}<button disabled>Running…</button>
+      {% else %}<form class="inline" method="post" action="/jobs/run"><input type="hidden" name="type" value="{{ i.type }}"><button class="primary">Run now</button></form>{% endif %}
+    </div>
+  </div>
+{% endfor %}
+</div>
+
+<h2>Recent runs</h2>
+<div class="card">
+<table class="hist">
+  <tr><th>Job</th><th>Started</th><th class="r">Took</th><th>Result</th></tr>
+{% for j in history %}
+  <tr>
+    <td>{{ names.get(j.type, j.type) }}{% if j.payload and '"repeat": false' in j.payload %} <span class="small muted">· one-off</span>{% endif %}</td>
+    <td>{{ when(j.started_at) }}</td>
+    <td class="r num">{% if j.status != 'running' %}{{ (j.updated_at - j.started_at) | span }}{% endif %}</td>
+    <td>{% if j.status == 'failed' %}<span class="h-bad" title="{{ j.last_error or '' }}">failed</span>{% elif j.status == 'running' %}<b>running</b>{% else %}<span class="muted">done</span>{% endif %}</td>
+  </tr>
+{% else %}
+  <tr><td colspan="4" class="empty">No runs yet.</td></tr>
+{% endfor %}
+</table>
+</div>
+{% endblock %}

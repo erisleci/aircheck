@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}Sources{% endblock %}
+{% block body %}
+<style>
+.form { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px 12px; padding: 14px; }
+.form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.form label.wide { grid-column: 1 / -1; }
+.form input, .form select { font: inherit; font-size: 14px; padding: 6px 10px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink); min-width: 0; }
+.form .go { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
+.form .check { flex-direction: row; align-items: center; gap: 8px; color: var(--ink); }
+details > summary { cursor: pointer; color: var(--accent); font-size: 14px; list-style: none; }
+details > summary::-webkit-details-marker { display: none; }
+details[open] > summary { margin-bottom: 4px; }
+.res-ok { color: var(--ok); } .res-bad { color: var(--bad); }
+.off { opacity: .55; }
+table.chan { width: 100%; border-collapse: collapse; font-size: 14px; }
+table.chan th, table.chan td { padding: 8px 10px; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
+table.chan th { color: var(--muted); font-weight: 500; border-top: 0; font-size: 13px; }
+.scroll { overflow-x: auto; }
+</style>
+
+<h1>Stream sources</h1>
+<p class="sub">The recorder takes a channel from the first M3U source (lowest priority number) with a free tuner/connection.
+  If a stream fails or stalls it moves on to the next stream, then to the next source.
+  Together these allow <b>{{ total }}</b> recording{{ 's' if total != 1 }} at once.</p>
+
+<div class="card list">
+{% for i in items %}{% set s = i.s %}
+  <div class="row {{ 'off' if not s.enabled }}">
+    <div class="grow">
+      <div><span class="title">{{ s.name }}</span>
+        <span class="pill">M3U</span>
+        <span class="pill">priority {{ s.priority }}</span>
+        <span class="pill">{{ s.max_connections }} connection{{ 's' if s.max_connections != 1 }}{% if i.in_use %}, {{ i.in_use }} recording{% endif %}</span>
+        {% if not s.enabled %}<span class="pill">off</span>{% endif %}
+      </div>
+      <div class="small muted" style="overflow-wrap:anywhere">{{ i.link }}</div>
+      {% if s.checked_at %}
+      <div class="small {{ 'res-ok' if s.check_ok else 'res-bad' }}" style="margin-top:4px">
+        {{ '✓' if s.check_ok else '✗' }} {{ s.check_note }} <span class="muted">· tested {{ when(s.checked_at) }}</span></div>
+      {% else %}<div class="small muted" style="margin-top:4px">Not tested yet.</div>{% endif %}
+      <details style="margin-top:8px">
+        <summary>Edit</summary>
+        <form class="form card" method="post" action="/sources/{{ s.id }}/edit" style="margin-top:8px">
+          <label>Name <input type="text" name="name" value="{{ s.name }}" required></label>
+          <label>Connections <input type="number" name="max_connections" min="1" max="20" value="{{ s.max_connections }}"></label>
+          <label>Priority (1 is tried first) <input type="number" name="priority" min="1" max="99" value="{{ s.priority }}"></label>
+          <label class="check"><input type="checkbox" name="enabled" value="1" {{ 'checked' if s.enabled }}> Use this source</label>
+          <label class="wide">New M3U playlist URL or path <input type="text" name="url" placeholder="leave empty to keep the current one"></label>
+          <div class="go"><button class="primary">Save</button></div>
+        </form>
+        <form class="inline" method="post" action="/sources/{{ s.id }}/delete" onsubmit="return confirm('Remove {{ s.name }} and its streams?')" style="display:block;margin-top:8px">
+          <button>Remove source</button></form>
+      </details>
+    </div>
+    <div class="actions">
+      <form class="inline" method="post" action="/sources/{{ s.id }}/test" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Testing…'">
+        <button title="Reads the M3U playlist and probes a few seconds of one channel">Test connection</button></form>
+    </div>
+  </div>
+{% else %}
+  <div class="empty">No stream source yet. Add an M3U playlist below.</div>
+{% endfor %}
+</div>
+
+<h2>Add an M3U source</h2>
+<form class="form card" method="post" action="/sources" id="add"
+      onsubmit="this.querySelector('.go button').disabled=true;this.querySelector('.go button').textContent='Adding and testing…'">
+  <label>Name <input type="text" name="name" placeholder="e.g. hdhr-tuner" required></label>
+  <label>Connections <input type="number" name="max_connections" min="1" max="20" value="1"></label>
+  <label>Priority (empty: last) <input type="number" name="priority" min="1" max="99"></label>
+  <label class="wide">M3U playlist URL or local path <input type="text" name="playlist" placeholder="http://tuner.local/lineup.m3u" required></label>
+  <div class="go"><button class="primary">Add and test</button>
+    <span class="small muted">Reads the playlist, matches configured channels, and probes one stream with ffprobe.</span></div>
+</form>
+
+<h2>Where each channel comes from</h2>
+<div class="card scroll">
+<table class="chan">
+  <tr><th>Channel</th>{% for i in items if i.s.enabled %}<th>{{ i.s.name }}</th>{% endfor %}</tr>
+  {% for c in channels %}
+  <tr><td><b>{{ c.name }}</b></td>
+    {% for i in items if i.s.enabled %}{% set n = counts_.get((i.s.id, c.key), 0) %}
+    <td class="small">{% if n %}{{ names[(i.s.id, c.key)]|join(', ') }}{% else %}<span class="h-bad">none</span>{% endif %}</td>
+    {% endfor %}</tr>
+  {% endfor %}
+</table>
+</div>
+{% endblock %}

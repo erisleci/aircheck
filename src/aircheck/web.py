@@ -1,0 +1,1806 @@
+"""The web UI (docs/DESIGN.md, "Web UI"): catalog, review, downloads and missing.
+
+Plain server-rendered pages with forms; no JavaScript needed. Anything slow (moving a
+file through ingest again) becomes a job, so a page never waits on ffmpeg.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import time
+from collections.abc import Iterator
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote, urlencode
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+
+from . import db, jobs, media, reference, sources, tracker, trim, window
+from .ingest import Ingester, IngestError
+from .matcher import Matcher, Query, search
+from .tmdb import is_tv_link, parse_tmdb_ref
+from .wanted import label_key, why_not_wanted
+
+router = APIRouter()
+templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+
+
+SERIES_MSG = (
+    "That's a TV series on TMDB. The app archives films only for now, so a series"
+    " can't be matched yet; use Skip on the review page to set it aside."
+)
+
+
+def get_conn(request: Request) -> Iterator[sqlite3.Connection]:
+    conn = db.connect(request.app.state.settings.db_path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+Conn = Depends(get_conn)
+
+
+def back(url: str, msg: str | None = None, **params: object) -> RedirectResponse:
+    q = {k: v for k, v in params.items() if v is not None}
+    if msg:
+        q["msg"] = msg
+    return RedirectResponse(url + (f"?{urlencode(q)}" if q else ""), status_code=303)
+
+
+def _fmt_time(request: Request, ts: int | None) -> str:
+    if not ts:
+        return ""
+    tz = ZoneInfo(request.app.state.settings.tz)
+    d = datetime.fromtimestamp(ts, tz)
+    now = datetime.now(tz)
+    return d.strftime("%H:%M") if d.date() == now.date() else d.strftime("%d %b %H:%M")
+
+
+def _size(n: int | float | None) -> str:
+    if not n:
+        return ""
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
+def _duration(s: float | None) -> str:
+    if not s:
+        return ""
+    m = round(s / 60)
+    return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{m} min"
+
+
+def _rate(r: float | None) -> str:
+    return f"{r / 1e6:.1f} MB/s" if r else ""
+
+
+def _span(s: float | None) -> str:
+    """Seconds as '45 s', '12 min', '3 h 05 min'."""
+    if s is None:
+        return ""
+    s = max(0, int(s))
+    if s < 60:
+        return f"{s} s"
+    m = round(s / 60)
+    return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{m} min"
+
+
+templates.env.filters["size"] = _size
+templates.env.filters["duration"] = _duration
+templates.env.filters["rate"] = _rate
+templates.env.filters["span"] = _span
+
+
+def _clock(s: float | None) -> str:
+    """Seconds into a file as h:mm:ss."""
+    s = max(0, int(s or 0))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _parse_clock(v: str) -> float | None:
+    """'1:02:03', '62:03' or '3723' as seconds."""
+    v = (v or "").strip()
+    if not v:
+        return None
+    try:
+        parts = [float(x) for x in v.split(":")]
+    except ValueError:
+        return None
+    if len(parts) > 3 or any(x < 0 for x in parts):
+        return None
+    total = 0.0
+    for x in parts:
+        total = total * 60 + x
+    return total
+
+
+templates.env.filters["clock"] = _clock
+
+
+def counts(conn: sqlite3.Connection, year_cutoff: int) -> dict[str, int]:
+    r = conn.execute(
+        """SELECT
+             (SELECT count(*) FROM copies WHERE title_id IS NULL) AS unsorted,
+             (SELECT count(*) FROM site_items WHERE status = 'new' AND title_id IS NULL
+                AND (year IS NULL OR year < :cutoff)) AS posts,
+             (SELECT count(*) FROM jobs WHERE status IN ('queued', 'running')) AS queued,
+             (SELECT count(*) FROM jobs WHERE status = 'failed') AS failed,
+             (SELECT count(*) FROM ref_titles WHERE kind = 'movie'
+                AND match IN ('review', 'none')) AS refs,
+             (SELECT count(DISTINCT c.title_id) FROM copies c JOIN titles t ON t.id = c.title_id
+                WHERE t.kind = 'movie') AS films,
+             (SELECT count(*) FROM copies WHERE needs_episode = 1) AS episodes,
+             (SELECT count(*) FROM series_follow) AS following,
+             (SELECT count(*) FROM recordings WHERE status = 'recording') AS recording,
+             (SELECT count(*) FROM recordings WHERE status = 'scheduled') AS scheduled,
+             (SELECT count(*) FROM copies WHERE needs_trim = 1) AS trim""",
+        {"cutoff": year_cutoff},
+    ).fetchone()
+    missing = len(sources.missing_items(conn, year_cutoff=year_cutoff))
+    return {
+        **dict(r),
+        "missing": missing,
+        "review": r["unsorted"] + r["posts"] + r["refs"],
+    }
+
+
+def render(request: Request, conn: sqlite3.Connection, page: str, **ctx) -> HTMLResponse:
+    return templates.TemplateResponse(
+        request,
+        page,
+        {
+            "counts": counts(conn, request.app.state.settings.year_cutoff),
+            "msg": request.query_params.get("msg"),
+            "when": lambda ts: _fmt_time(request, ts),
+            "now_ts": int(time.time()),
+            **ctx,
+        },
+    )
+
+
+def display_title(t) -> str:
+    return t["title_sq"] or t["title_en"] or t["original_title"] or "untitled"
+
+
+def copy_name(c) -> str:
+    """A copy on the Trim pages (c joined with its title as t_kind): a film by its
+    title, an episode by its file ("Eckhart S01E01"), a recording waiting to be
+    identified by its show and airing ("Eckhart, 2026-11-16 1750 Çufo")."""
+    stem = Path(c["path"]).stem
+    if not c["title_id"]:
+        return stem
+    if c["t_kind"] == "episode":
+        return stem
+    if c["t_kind"] == "show":
+        return f"{display_title(c)}, {stem}"
+    return display_title(c)
+
+
+# ---- catalog --------------------------------------------------------------
+
+
+@router.get("/", response_class=HTMLResponse)
+def catalog(request: Request, q: str = "", conn: sqlite3.Connection = Conn):
+    sql = """SELECT t.*, EXISTS (SELECT 1 FROM want_other_dub w WHERE w.title_id = t.id)
+                 AS other_dub
+             FROM titles t WHERE t.kind = 'movie'
+             AND EXISTS (SELECT 1 FROM copies c WHERE c.title_id = t.id)"""
+    args: list[object] = []
+    if q.strip():
+        like = f"%{q.strip()}%"
+        sql += " AND (t.title_sq LIKE ? OR t.title_en LIKE ? OR t.original_title LIKE ?)"
+        args += [like, like, like]
+    sql += " ORDER BY coalesce(t.title_sq, t.title_en, t.original_title) COLLATE NOCASE"
+    titles = conn.execute(sql, args).fetchall()
+    copies: dict[int, list] = {}
+    for c in conn.execute("SELECT * FROM copies WHERE title_id IS NOT NULL ORDER BY id"):
+        copies.setdefault(c["title_id"], []).append(c)
+    films = [{"t": t, "name": display_title(t), "copies": copies.get(t["id"], [])} for t in titles]
+    return render(request, conn, "catalog.html", films=films, q=q)
+
+
+@router.get("/copies/{copy_id}", response_class=HTMLResponse)
+def copy_page(request: Request, copy_id: int, conn: sqlite3.Connection = Conn):
+    c = conn.execute("SELECT * FROM copies WHERE id = ?", (copy_id,)).fetchone()
+    if c is None:
+        raise HTTPException(404, "no such copy")
+    t = None
+    other_dub = False
+    if c["title_id"] is not None:
+        t = conn.execute("SELECT * FROM titles WHERE id = ?", (c["title_id"],)).fetchone()
+        other_dub = bool(
+            conn.execute(
+                "SELECT 1 FROM want_other_dub WHERE title_id = ?", (c["title_id"],)
+            ).fetchone()
+        )
+    review = json.loads(c["review"]) if c["review"] else None
+    pending = conn.execute(
+        """SELECT * FROM jobs WHERE status IN ('queued', 'running')
+           AND type IN ('refile', 'relabel') AND json_extract(payload, '$.copy_id') = ?""",
+        (copy_id,),
+    ).fetchone()
+    return render(
+        request,
+        conn,
+        "copy.html",
+        c=c,
+        t=t,
+        name=display_title(t) if t else Path(c["path"]).stem,
+        notes=json.loads(c["health_notes"]) if c["health_notes"] else [],
+        lang=json.loads(c["lang_check"]) if c["lang_check"] else None,
+        review=review,
+        other_dub=other_dub,
+        pending=pending,
+        on_disk=Path(c["path"]).exists(),
+    )
+
+
+@router.post("/copies/{copy_id}/label")
+def copy_label(
+    request: Request,
+    copy_id: int,
+    label: str = Form(""),
+    next: str = Form(""),
+    conn: sqlite3.Connection = Conn,
+):
+    to = next if next.startswith("/") and not next.startswith("//") else f"/copies/{copy_id}"
+    ing = Ingester(request.app.state.settings, conn, Matcher(conn, None), None, refresh=None)
+    try:
+        ing.relabel(copy_id, label)
+    except IngestError as e:
+        return back(to, str(e))
+    refresh = request.app.state.refresh
+    if refresh:
+        refresh()
+    return back(to, f"Label saved: {label}." if label else "Label saved.")
+
+
+@router.post("/titles/{title_id}/other-dub")
+def other_dub(
+    title_id: int, want: str = Form(""), next: str = Form("/"), conn: sqlite3.Connection = Conn
+):
+    with conn:
+        if want:
+            conn.execute("INSERT OR IGNORE INTO want_other_dub (title_id) VALUES (?)", (title_id,))
+        else:
+            conn.execute("DELETE FROM want_other_dub WHERE title_id = ?", (title_id,))
+    msg = (
+        "Marked: another dub of this film is wanted."
+        if want
+        else "Another dub is no longer wanted."
+    )
+    return back(next if next.startswith("/") and not next.startswith("//") else "/", msg)
+
+
+# ---- review ---------------------------------------------------------------
+
+
+@router.get("/review", response_class=HTMLResponse)
+def review(request: Request, conn: sqlite3.Connection = Conn):
+    unsorted = []
+    for c in conn.execute("SELECT * FROM copies WHERE title_id IS NULL ORDER BY id"):
+        r = json.loads(c["review"]) if c["review"] else {}
+        pending = conn.execute(
+            """SELECT 1 FROM jobs WHERE status IN ('queued', 'running') AND type = 'refile'
+               AND json_extract(payload, '$.copy_id') = ?""",
+            (c["id"],),
+        ).fetchone()
+        unsorted.append(
+            {
+                "c": c,
+                "name": Path(c["path"]).name,
+                "hints": r.get("hints", {}),
+                "candidates": r.get("candidates", [])[:4],
+                "pending": bool(pending),
+            }
+        )
+    # A post from the cutoff year on can't be wanted, so it isn't worth matching by hand.
+    posts = conn.execute(
+        """SELECT * FROM site_items WHERE status = 'new' AND title_id IS NULL
+           AND (year IS NULL OR year < ?) ORDER BY year, title_sq""",
+        (request.app.state.settings.year_cutoff,),
+    ).fetchall()
+    refs = []
+    for r in conn.execute(
+        """SELECT * FROM ref_titles WHERE kind = 'movie' AND match IN ('review', 'none')
+           ORDER BY animated DESC, year, title_en"""
+    ):
+        refs.append({"r": r, "candidates": json.loads(r["candidates"] or "[]")[:4]})
+    return render(request, conn, "review.html", unsorted=unsorted, posts=posts, refs=refs)
+
+
+def _target(conn: sqlite3.Connection, kind: str, item_id: int):
+    if kind == "site":
+        row = conn.execute("SELECT * FROM site_items WHERE id = ?", (item_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "no such post")
+        q = Query(
+            title_sq=row["title_sq"],
+            title_en=row["title_en"],
+            year=row["year"],
+            source=f"site:{row['site']}",
+        )
+        return row, q, row["title_en"] or row["title_sq"] or ""
+    if kind == "copy":
+        row = conn.execute("SELECT * FROM copies WHERE id = ?", (item_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "no such copy")
+        h = (json.loads(row["review"]) if row["review"] else {}).get("hints", {})
+        q = Query(
+            title_sq=h.get("title_sq"),
+            title_en=h.get("title_en"),
+            original_title=h.get("original_title"),
+            year=h.get("year"),
+            source=h.get("source_kind") or row["source_kind"],
+        )
+        default = h.get("title_en") or h.get("title_sq") or h.get("original_title")
+        if not default and row["title_id"]:
+            t = conn.execute("SELECT * FROM titles WHERE id = ?", (row["title_id"],)).fetchone()
+            default = t["title_en"] or t["original_title"]
+        return row, q, default or Path(row["path"]).stem
+    if kind == "ref":
+        row = conn.execute("SELECT * FROM ref_titles WHERE id = ?", (item_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "no such archive title")
+        q = Query(
+            title_sq=row["title_sq"],
+            title_en=row["title_en"],
+            original_title=row["original_title"],
+            year=row["year"],
+            source=f"site:{row['source']}",
+        )
+        return row, q, row["title_en"] or row["title_sq"] or ""
+    raise HTTPException(404, "unknown kind")
+
+
+@router.get("/match/{kind}/{item_id}", response_class=HTMLResponse)
+def match_page(
+    request: Request,
+    kind: str,
+    item_id: int,
+    q: str | None = None,
+    year: str | None = None,
+    conn: sqlite3.Connection = Conn,
+):
+    row, query, default = _target(conn, kind, item_id)
+    text = (q if q is not None else default).strip()
+    # The year box starts with the source's year; an empty box searches without one.
+    if year is None:
+        year_n = query.year
+    else:
+        year_n = int(year) if year.strip().isdigit() else None
+    tmdb = request.app.state.tmdb
+    results, error = [], None
+    ref = parse_tmdb_ref(text)
+    if is_tv_link(text):
+        error = SERIES_MSG
+    elif text and tmdb is None:
+        error = "TMDB_API_KEY is not set, so search is off. Enter a TMDB ID instead."
+    elif text:
+        if ref is not None:
+            # An ID, "10681-wall-e" or a TMDB link: show that film to confirm.
+            try:
+                results.append(tmdb.movie_details(ref))
+            except Exception as e:  # noqa: BLE001
+                error = f"No TMDB film with ID {ref} ({e.__class__.__name__})."
+        if ref is None or text.isdigit():
+            # A bare number may also be a title ("1917"): search it too.
+            error = None if results else error
+            seen = {m.tmdb_id for m in results}
+            found = []
+            for lang in ("en-US", "sq-AL"):
+                for m in search(tmdb, text, lang, year_n):
+                    if m.tmdb_id not in seen:
+                        seen.add(m.tmdb_id)
+                        found.append(m)
+            if year_n:
+                # Films from around the source's year first, then TMDB's order.
+                found.sort(key=lambda m: m.year is None or abs(m.year - year_n) > 1)
+            results = (results + found)[:12]
+    return render(
+        request,
+        conn,
+        "match.html",
+        kind=kind,
+        row=row,
+        query=query,
+        text=text,
+        year=year_n,
+        results=results,
+        error=error,
+    )
+
+
+@router.post("/match/{kind}/{item_id}")
+def match_pick(
+    request: Request,
+    kind: str,
+    item_id: int,
+    tmdb_id: str = Form(...),
+    conn: sqlite3.Connection = Conn,
+):
+    row, query, _ = _target(conn, kind, item_id)
+    if is_tv_link(tmdb_id):
+        return back(f"/match/{kind}/{item_id}", SERIES_MSG)
+    ref = parse_tmdb_ref(tmdb_id)
+    if ref is None:
+        return back(
+            f"/match/{kind}/{item_id}",
+            f"{tmdb_id.strip()!r} isn't a TMDB ID. Use the number, e.g. 10681, or the film's link.",
+        )
+    tmdb_id = ref
+    settings = request.app.state.settings
+    matcher = Matcher(conn, request.app.state.tmdb)
+    try:
+        title_id = matcher.confirm(query, tmdb_id=tmdb_id)
+    except Exception as e:  # noqa: BLE001
+        return back(f"/match/{kind}/{item_id}", f"Could not load TMDB film {tmdb_id}: {e}")
+    t = conn.execute("SELECT * FROM titles WHERE id = ?", (title_id,)).fetchone()
+    name = f"{display_title(t)} ({t['year']})" if t["year"] else display_title(t)
+
+    if kind == "ref":
+        reference.confirm(conn, item_id, title_id)
+        jobs.enqueue(conn, "nfo", {"title_id": title_id})
+        return back(f"/archive/{item_id}", f"Matched to {name}.")
+
+    if kind == "copy":
+        jobs.enqueue(conn, "refile", {"copy_id": item_id, "tmdb_id": tmdb_id})
+        return back(
+            "/review" if row["title_id"] is None else f"/copies/{item_id}",
+            f"Filing it as {name}. It moves in a minute or two.",
+        )
+
+    with conn:
+        conn.execute("UPDATE site_items SET title_id = ? WHERE id = ?", (title_id, item_id))
+    reason = why_not_wanted(
+        conn, title_id, year_cutoff=settings.year_cutoff, dub_label=row["dub_label"]
+    )
+    if not sources.can_fetch(row["site"]):
+        with conn:
+            conn.execute("UPDATE site_items SET status = 'missing' WHERE id = ?", (item_id,))
+        if reason is None:
+            return back(
+                "/review",
+                f"Matched to {name}. {row['site']} can't be downloaded from yet,"
+                " so it's on the Missing page.",
+            )
+        return back("/review", f"Matched to {name}. Not wanted: {reason}.")
+    if reason is None:
+        sources.queue(conn, item_id)
+        return back("/review", f"Matched to {name} and queued for tonight's downloads.")
+    return back("/review", f"Matched to {name}. Not downloading it: {reason}.")
+
+
+@router.post("/ref/{ref_id}/skip")
+def ref_skip(ref_id: int, conn: sqlite3.Connection = Conn):
+    with conn:
+        conn.execute("UPDATE ref_titles SET match = 'skipped' WHERE id = ?", (ref_id,))
+    return back("/review", "Set aside.")
+
+
+@router.post("/site/{item_id}/skip")
+def site_skip(item_id: int, conn: sqlite3.Connection = Conn):
+    with conn:
+        conn.execute("UPDATE site_items SET status = 'skipped' WHERE id = ?", (item_id,))
+    return back("/review", "Skipped.")
+
+
+# ---- downloads and jobs ---------------------------------------------------
+
+
+@router.get("/downloads", response_class=HTMLResponse)
+def downloads(request: Request, conn: sqlite3.Connection = Conn):
+    settings = request.app.state.settings
+    rows = conn.execute(
+        """SELECT j.*, s.title_sq, s.title_en, s.year, s.url, s.external_id, s.site
+           FROM jobs j LEFT JOIN site_items s
+             ON j.type = 'fetch' AND s.id = json_extract(j.payload, '$.item_id')
+           WHERE j.status IN ('running', 'queued', 'failed')
+           ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
+                    CASE j.type WHEN 'fetch' THEN 1 ELSE 0 END, j.run_after, j.id"""
+    ).fetchall()
+    done = conn.execute(
+        """SELECT j.*, s.title_sq, s.title_en, s.year, s.url
+           FROM jobs j LEFT JOIN site_items s
+             ON j.type = 'fetch' AND s.id = json_extract(j.payload, '$.item_id')
+           WHERE j.status IN ('done', 'cancelled')
+           AND coalesce(json_extract(j.payload, '$.repeat'), 0) = 0
+           ORDER BY j.updated_at DESC, j.id DESC LIMIT 15"""
+    ).fetchall()  # the app's own repeating jobs (guide, VOD lists, cleanup) aren't news
+
+    def film(title_id) -> str | None:
+        t = conn.execute(
+            "SELECT title_sq, title_en, year FROM titles WHERE id = ?", (title_id,)
+        ).fetchone()
+        if t is None:
+            return None
+        name = t["title_sq"] or t["title_en"] or f"film {title_id}"
+        return f"{name} ({t['year']})" if t["year"] else name
+
+    def copy_film(copy_id) -> str:
+        c = conn.execute("SELECT title_id, path FROM copies WHERE id = ?", (copy_id,)).fetchone()
+        if c is None:
+            return f"copy {copy_id}"
+        return film(c["title_id"]) or Path(c["path"]).name
+
+    def describe(j) -> str:
+        p = json.loads(j["payload"])
+        t = j["type"]
+        if t == "fetch":
+            name = j["title_sq"] or j["title_en"] or f"post {p.get('item_id')}"
+            return f"{name} ({j['year']})" if j["year"] else name
+        if t == "ingest":
+            name = Path(p.get("path", "")).name
+            # A download is named after its source id (IPTV: provider:stream -> 1-1690216).
+            stem = Path(name).stem.split(".")[0]
+            s = conn.execute(
+                """SELECT title_sq, title_en, year FROM site_items
+                   WHERE replace(external_id, ':', '-') = ? LIMIT 1""",
+                (stem,),
+            ).fetchone()
+            if s and (s["title_sq"] or s["title_en"]):
+                label = s["title_sq"] or s["title_en"]
+                return f"{label} ({s['year']})" if s["year"] else label
+            return name
+        if t in ("refile", "relabel"):
+            return copy_film(p.get("copy_id"))
+        if t == "trim":
+            return f"Cut {copy_film(p.get('copy_id'))}"
+        if t == "nfo":
+            return f"Metadata for {film(p.get('title_id')) or 'a film'}"
+        if t == "epg":
+            return "Read the TV guide"
+        if t == "cleanup":
+            return "Clean up old files"
+        if t == "rename":
+            return "Rename film folders"
+        return t
+
+    def progress(j) -> str | None:
+        if j["type"] != "fetch" or j["status"] != "running" or not j["external_id"]:
+            return None
+        part = settings.downloads_dir / j["site"] / f"{j['external_id']}.mp4.part"
+        return _size(part.stat().st_size) if part.exists() else None
+
+    items = [{"j": j, "what": describe(j), "progress": progress(j)} for j in rows]
+    recent = [{"j": j, "what": describe(j)} for j in done]
+    return render(
+        request, conn, "downloads.html", items=items, recent=recent, paused=window.paused(conn)
+    )
+
+
+@router.post("/downloads/{action}")
+def downloads_action(action: str, conn: sqlite3.Connection = Conn):
+    if action == "pause":
+        window.pause(conn)
+        return back("/downloads", "Downloads paused. The running one stops in a few seconds.")
+    if action == "resume":
+        window.resume(conn)
+        return back("/downloads", "Downloads resumed.")
+    if action == "now":
+        with conn:
+            n = conn.execute(
+                """UPDATE jobs SET payload = json_set(payload, '$.now', json('true')),
+                       run_after = unixepoch(), updated_at = unixepoch()
+                   WHERE type = 'fetch' AND status = 'queued'"""
+            ).rowcount
+        return back("/downloads", f"Downloading all {n} now, outside the night window.")
+    raise HTTPException(404, f"no action {action}")
+
+
+def _scheduled(settings) -> list[tuple[str, str, str, str]]:
+    """The app's own jobs, as (type, name, what it does, how often)."""
+    return [
+        ("epg", "TV guide",
+         "Reads the channel list and XMLTV guide, schedules recordings of wanted films and"
+         " followed shows, and announces new old animated shows.",
+         f"every {settings.epg_refresh_h} h"),
+        ("cleanup", "Cleanup",
+         "Removes old test clips from before recordings, and repeat recordings after"
+         f" {settings.series_repeat_keep_d} days.", "every 12 h"),
+        ("rename", "Rename folders",
+         "Renames film folders filed under an older naming.", "when the app starts"),
+    ]  # fmt: skip
+
+
+@router.get("/jobs", response_class=HTMLResponse)
+def jobs_page(request: Request, conn: sqlite3.Connection = Conn):
+    sched = _scheduled(request.app.state.settings)
+    names = {t: name for t, name, _, _ in sched}
+    items = []
+    for t, name, what, every in sched:
+        current = conn.execute(
+            """SELECT * FROM jobs WHERE type = ? AND status IN ('running', 'queued')
+               ORDER BY status = 'running' DESC, run_after, id LIMIT 1""",
+            (t,),
+        ).fetchone()
+        last = conn.execute(
+            """SELECT * FROM jobs WHERE type = ? AND status IN ('done', 'failed')
+               AND started_at IS NOT NULL ORDER BY started_at DESC, id DESC LIMIT 1""",
+            (t,),
+        ).fetchone()
+        progress = json.loads(current["progress"]) if current and current["progress"] else None
+        items.append(
+            {"type": t, "name": name, "what": what, "every": every,
+             "current": current, "last": last, "progress": progress}
+        )  # fmt: skip
+    marks = ",".join("?" * len(names))
+    history = conn.execute(
+        f"""SELECT * FROM jobs WHERE type IN ({marks}) AND started_at IS NOT NULL
+            AND status IN ('running', 'done', 'failed')
+            ORDER BY started_at DESC, id DESC LIMIT 30""",
+        list(names),
+    ).fetchall()
+    busy = conn.execute(
+        "SELECT type FROM jobs WHERE status = 'running' ORDER BY started_at LIMIT 1"
+    ).fetchone()
+    return render(
+        request, conn, "jobs.html", items=items, history=history, names=names,
+        busy=busy["type"] if busy else None,
+    )  # fmt: skip
+
+
+@router.post("/jobs/run")
+def jobs_run(request: Request, conn: sqlite3.Connection = Conn, type: str = Form(...)):  # noqa: A002
+    names = {t: name for t, name, _, _ in _scheduled(request.app.state.settings)}
+    if type not in names:
+        raise HTTPException(404, f"no job {type}")
+    name = names[type]
+    if conn.execute("SELECT 1 FROM jobs WHERE type = ? AND status = 'running'", (type,)).fetchone():
+        return back("/jobs", f"{name} is running right now.")
+    # Bring the queued run forward, so the next one still comes a full interval after it.
+    with conn:
+        moved = conn.execute(
+            """UPDATE jobs SET run_after = unixepoch(), updated_at = unixepoch()
+               WHERE id = (SELECT id FROM jobs WHERE type = ? AND status = 'queued'
+                           ORDER BY run_after, id LIMIT 1)""",
+            (type,),
+        ).rowcount
+    if not moved:
+        jobs.enqueue(conn, type, {"repeat": True})
+    busy = conn.execute("SELECT type FROM jobs WHERE status = 'running' LIMIT 1").fetchone()
+    if busy:
+        return back("/jobs", f"{name} runs once the job running now ({busy['type']}) is done.")
+    return back("/jobs", f"{name} is starting; reload in a minute.")
+
+
+@router.post("/jobs/{job_id}/{action}")
+def job_action(job_id: int, action: str, conn: sqlite3.Connection = Conn):
+    j = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if j is None:
+        raise HTTPException(404, "no such job")
+    if j["status"] == "running":
+        return back("/downloads", "That job is running right now; try again when it ends.")
+    p = json.loads(j["payload"])
+    with conn:
+        if action == "retry" and j["status"] == "failed":
+            conn.execute(
+                """UPDATE jobs SET status = 'queued', attempts = 0, run_after = unixepoch(),
+                       updated_at = unixepoch() WHERE id = ?""",
+                (job_id,),
+            )
+            msg = "Queued again."
+        elif action == "now" and j["status"] == "queued" and j["type"] == "fetch":
+            p["now"] = True
+            conn.execute(
+                """UPDATE jobs SET payload = ?, run_after = unixepoch(),
+                       updated_at = unixepoch() WHERE id = ?""",
+                (json.dumps(p), job_id),
+            )
+            msg = "Downloading it now, outside the night window."
+        elif action == "cancel" and j["status"] in ("queued", "failed"):
+            conn.execute(
+                "UPDATE jobs SET status = 'cancelled', updated_at = unixepoch() WHERE id = ?",
+                (job_id,),
+            )
+            if j["type"] == "fetch" and p.get("item_id"):
+                conn.execute(
+                    "UPDATE site_items SET status = 'new' WHERE id = ? AND status = 'queued'",
+                    (p["item_id"],),
+                )
+            msg = "Cancelled."
+        else:
+            raise HTTPException(400, f"can't {action} a {j['status']} {j['type']} job")
+    return back("/downloads", msg)
+
+
+# ---- missing --------------------------------------------------------------
+
+
+@router.get("/missing", response_class=HTMLResponse)
+def missing(request: Request, conn: sqlite3.Connection = Conn):
+    rows = sources.missing_items(conn, year_cutoff=request.app.state.settings.year_cutoff)
+    # Three kinds: films not owned at all; films owned only with an unknown dub (often
+    # this very dub, so one click labels the copy); films owned in another named dub.
+    sections: dict[str, list[dict]] = {"none": [], "unknown": [], "other": []}
+    for r in rows:
+        copies = (
+            conn.execute(
+                "SELECT id, dub_label FROM copies WHERE title_id = ? AND health = 'ok' ORDER BY id",
+                (r["title_id"],),
+            ).fetchall()
+            if r["title_id"]
+            else []
+        )
+        unknown = [c for c in copies if label_key(c["dub_label"]) is None]
+        named = sorted({c["dub_label"] for c in copies if label_key(c["dub_label"])})
+        item = {"r": r, "unknown_copy": unknown[0]["id"] if unknown else None, "owned": named}
+        if not copies:
+            sections["none"].append(item)
+        elif unknown and label_key(r["dub_label"]):
+            sections["unknown"].append(item)
+        else:
+            sections["other"].append(item)
+    return render(
+        request, conn, "missing.html", sections=sections, total=len(rows), fetchable=sources.SITES
+    )
+
+
+@router.post("/site/{item_id}/retry")
+def site_retry(item_id: int, conn: sqlite3.Connection = Conn):
+    row = conn.execute("SELECT site FROM site_items WHERE id = ?", (item_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "no such post")
+    if not sources.can_fetch(row["site"]):
+        raise HTTPException(400, f"{row['site']} can't be downloaded from yet")
+    sources.queue(conn, item_id)
+    return back("/missing", "Queued for tonight's downloads.")
+
+
+# ---- tracker --------------------------------------------------------------
+
+
+def _tracker_ctx(request: Request, conn: sqlite3.Connection) -> dict:
+    now = time.time()
+    return {
+        "tr": tracker.build(conn, request.app.state.settings, now),
+        "now_ts": int(now),
+        "when": lambda ts: _fmt_time(request, ts),
+        "clock": lambda d: d.strftime("%H:%M") if d else "",
+    }
+
+
+@router.get("/tracker", response_class=HTMLResponse)
+def tracker_page(request: Request, conn: sqlite3.Connection = Conn):
+    return render(request, conn, "tracker.html", **_tracker_ctx(request, conn))
+
+
+@router.get("/tracker/live", response_class=HTMLResponse)
+def tracker_live(request: Request, conn: sqlite3.Connection = Conn):
+    """The page's live part on its own, for the page to refresh itself."""
+    return templates.TemplateResponse(request, "tracker_live.html", _tracker_ctx(request, conn))
+
+
+# ---- archive (reference data) ---------------------------------------------------
+
+ARCHIVE_FILTERS = {
+    "wanted": "Wanted, no source yet",
+    "all": "All",
+    "have": "In the library",
+    "queued": "Queued",
+    "missing": "On a site, no direct video",
+    "available": "On a site, not queued",
+    "none": "No source yet",
+    "unmatched": "Not matched",
+}
+
+
+def film_poster(conn: sqlite3.Connection, refs, *, small: bool = False) -> str | None:
+    """The reference catalog's local poster, else TMDB's."""
+    for r in refs:
+        if r["poster"]:
+            return "/archive/file/" + quote(r["poster"])
+    tid = next((r["title_id"] for r in refs if r["title_id"]), None)
+    if tid is None:
+        return None
+    row = conn.execute("SELECT poster_url FROM titles WHERE id = ?", (tid,)).fetchone()
+    url = row["poster_url"] if row else None
+    if url and small:
+        url = url.replace("/t/p/w500/", "/t/p/w185/")
+    return url
+
+
+@router.get("/archive/file/{path:path}")
+def archive_file(request: Request, path: str):
+    """An image from a saved site (posters, voice actors' photos), for pages and Jellyfin."""
+    root = request.app.state.settings.archive_root.resolve()
+    f = (root / path).resolve()
+    if not f.is_relative_to(root) or not f.is_file():
+        raise HTTPException(404, "no such file")
+    return FileResponse(f, headers={"Cache-Control": "max-age=86400"})
+
+
+@router.get("/archive", response_class=HTMLResponse)
+def archive(
+    request: Request,
+    show: str = "wanted",
+    q: str = "",
+    kind: str = "animated",
+    conn: sqlite3.Connection = Conn,
+):
+    settings = request.app.state.settings
+    sql = "SELECT * FROM ref_titles WHERE kind = 'movie'"
+    args: list[object] = []
+    if kind == "animated":
+        sql += " AND animated = 1"
+    elif kind == "live":
+        sql += " AND animated = 0"
+    if q.strip():
+        like = f"%{q.strip()}%"
+        sql += " AND (title_sq LIKE ? OR title_en LIKE ? OR original_title LIKE ?)"
+        args += [like, like, like]
+    sql += " ORDER BY year, title_en COLLATE NOCASE"
+    rows, tally = [], {k: 0 for k in reference.STATES}
+    seen: set[int] = set()
+    for r in conn.execute(sql, args).fetchall():
+        if r["title_id"] is not None:
+            if r["title_id"] in seen:
+                continue  # the same film from another source: shown once
+            seen.add(r["title_id"])
+        refs = reference.film_refs(conn, r)
+        st = reference.film_standing(conn, refs)
+        top = refs[0]
+        tally[st["state"]] += 1
+        year = top["year"] or r["year"]
+        wanted = st["state"] == "none" and top["animated"] and year and year < settings.year_cutoff
+        if show == "wanted" and not wanted:
+            continue
+        if show not in ("all", "wanted") and st["state"] != show:
+            continue
+        rows.append({"r": top, "year": year, "poster": film_poster(conn, refs, small=True), **st})
+    series = conn.execute("SELECT count(*) FROM ref_titles WHERE kind = 'series'").fetchone()[0]
+    return render(
+        request,
+        conn,
+        "archive.html",
+        rows=rows,
+        tally=tally,
+        show=show,
+        q=q,
+        kind=kind,
+        filters=ARCHIVE_FILTERS,
+        states=reference.STATES,
+        series=series,
+        cutoff=settings.year_cutoff,
+    )
+
+
+@router.get("/archive/{ref_id}", response_class=HTMLResponse)
+def archive_title(request: Request, ref_id: int, conn: sqlite3.Connection = Conn):
+    r = conn.execute("SELECT * FROM ref_titles WHERE id = ?", (ref_id,)).fetchone()
+    if r is None:
+        raise HTTPException(404, "no such archive title")
+    refs = reference.film_refs(conn, r)
+    st = reference.film_standing(conn, refs)
+    r = refs[0] if r["title_id"] is not None else r
+    dubs = []
+    for x in st["dubs"]:
+        d = x["d"]
+        credits = conn.execute(
+            """SELECT c.*, p.photo, p.page AS person_page FROM ref_credits c
+               LEFT JOIN ref_people p ON p.id = c.person_id
+               WHERE c.dub_id = ? ORDER BY c.kind, c.position""",
+            (d["id"],),
+        ).fetchall()
+        dubs.append(
+            {
+                **x,
+                "cast": [c for c in credits if c["kind"] == "cast"],
+                "crew": [c for c in credits if c["kind"] == "crew"],
+                "songs": json.loads(d["songs"] or "[]"),
+            }
+        )
+    t = None
+    if r["title_id"]:
+        t = conn.execute("SELECT * FROM titles WHERE id = ?", (r["title_id"],)).fetchone()
+    return render(
+        request,
+        conn,
+        "archive_title.html",
+        r=r,
+        t=t,
+        st=st,
+        dubs=dubs,
+        states=reference.STATES,
+        trivia=[x for ref in refs for x in json.loads(ref["trivia"] or "[]")],
+        categories=sorted({x for ref in refs for x in json.loads(ref["categories"] or "[]")}),
+        refs=refs,
+        poster=film_poster(conn, refs),
+        reason=reference.wanted_reason(conn, r, request.app.state.settings.year_cutoff),
+    )
+
+
+@router.get("/archive/person/{person_id}", response_class=HTMLResponse)
+def archive_person(request: Request, person_id: int, conn: sqlite3.Connection = Conn):
+    p = conn.execute("SELECT * FROM ref_people WHERE id = ?", (person_id,)).fetchone()
+    if p is None:
+        raise HTTPException(404, "no such person")
+    roles = conn.execute(
+        """SELECT c.kind, c.role, d.studio, d.studio_source, r.id AS ref_id, r.title_sq,
+               r.title_en, r.year, r.kind AS title_kind
+           FROM ref_credits c JOIN ref_dubs d ON d.id = c.dub_id
+           JOIN ref_titles r ON r.id = d.ref_title_id
+           WHERE c.person_id = ? ORDER BY r.year, r.title_en""",
+        (person_id,),
+    ).fetchall()
+    return render(request, conn, "archive_person.html", p=p, roles=roles)
+
+
+# ---- guide ------------------------------------------------------------------
+
+
+def _local_back(url: str | None) -> str:
+    return url if url and url.startswith("/guide") else "/guide"
+
+
+def _tmdb_ref(p: sqlite3.Row) -> dict | None:
+    """The TMDB page for a guide programme, with its English name: the catalog title a
+    film matched, else the film or show TMDB's search found when deciding film or series."""
+    if p["kind"] == "movie":
+        if p["tmdb_id"]:
+            return {
+                "url": f"https://www.themoviedb.org/movie/{p['tmdb_id']}",
+                "name": p["title_en"] or p["t_title_sq"],
+                "year": p["t_year"],
+                "sure": True,
+            }
+        if p["k_movie_id"]:
+            return {
+                "url": f"https://www.themoviedb.org/movie/{p['k_movie_id']}",
+                "name": p["k_movie_title"],
+                "year": p["k_movie_year"],
+                "sure": False,
+            }
+    elif p["k_tv_id"]:
+        return {
+            "url": f"https://www.themoviedb.org/tv/{p['k_tv_id']}",
+            "name": p["k_tv_name"],
+            "year": p["k_tv_year"],
+            "sure": False,
+        }
+    return None
+
+
+@router.get("/guide", response_class=HTMLResponse)
+def guide(
+    request: Request,
+    day: int = 0,
+    ch: str | None = None,
+    all: int = 0,  # noqa: A002
+    conn: sqlite3.Connection = Conn,
+):
+    from datetime import timedelta
+
+    from . import epg
+    from .channels import BY_KEY, CHANNELS
+    from .recorder import segments
+
+    settings = request.app.state.settings
+    tz = ZoneInfo(settings.tz)
+    now = int(time.time())
+    today = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    day = max(0, min(day, epg.DAYS - 1))
+    ch = ch if ch in BY_KEY else None
+    d0 = today + timedelta(days=day)
+    start, end = int(d0.timestamp()), int((d0 + timedelta(days=1)).timestamp())
+    if day == 0:
+        start = max(start, now - 3 * 3600)  # what's on now and the rest of today
+
+    days = []
+    for i in range(epg.DAYS):
+        d = today + timedelta(days=i)
+        days.append((i, "Today" if i == 0 else "Tomorrow" if i == 1 else d.strftime("%a %d %b")))
+
+    follows = {
+        r["key"]: r["title_id"]
+        for r in conn.execute(
+            "SELECT s.key, s.title_id FROM shows s JOIN series_follow f ON f.title_id = s.title_id"
+        )
+    }
+    rows = []
+    for p in epg.programmes(conn, start, end, channel=ch, films_only=not all):
+        raw = json.loads(p["raw"] or "{}")
+        st = epg.status(conn, p, settings)
+        rows.append(
+            {
+                "p": p,
+                "tmdb": _tmdb_ref(p),
+                "ch": BY_KEY.get(p["channel"]),
+                "thumb": raw.get("thumbnail") or p["poster_url"],
+                "genres": raw.get("genres") or [],
+                "pg": raw.get("pg"),
+                "st": st,
+                "on_air": p["start"] <= now < p["end"],
+                "past": p["end"] <= now,
+                "minutes": (p["end"] - p["start"]) // 60,
+                "show_id": follows.get(p["show_key"]),
+            }
+        )
+
+    recs = conn.execute(
+        """SELECT r.*, p.title, p.channel, p.start, p.end, p.year, p.kind,
+                  t.tmdb_id, t.title_en, t.title_sq AS t_title_sq, t.year AS t_year,
+                  k.movie_id AS k_movie_id, k.movie_title AS k_movie_title,
+                  k.movie_year AS k_movie_year, k.tv_id AS k_tv_id, k.tv_name AS k_tv_name,
+                  k.tv_year AS k_tv_year
+           FROM recordings r
+           JOIN epg_programmes p ON p.id = r.programme_id
+           LEFT JOIN epg_matches m ON m.programme_id = p.id
+           LEFT JOIN titles t ON t.id = coalesce(r.title_id, m.title_id)
+           LEFT JOIN programme_kinds k ON k.key = p.show_key
+           WHERE r.status IN ('scheduled', 'recording')
+              OR (r.status IN ('done', 'failed') AND r.updated_at > ?)
+           ORDER BY CASE r.status WHEN 'recording' THEN 0 WHEN 'scheduled' THEN 1 ELSE 2 END,
+                    CASE WHEN r.status IN ('done', 'failed') THEN -r.updated_at ELSE r.rec_start END
+           LIMIT 40""",
+        (now - 2 * 86400,),
+    ).fetchall()
+    rec_items = []
+    for r in recs:
+        size = None
+        if r["status"] == "recording":
+            size = sum(
+                path.stat().st_size
+                for s, path in segments(settings.captures_dir / r["channel"])
+                if s >= r["rec_start"] - 90
+            )
+        test = conn.execute(
+            "SELECT * FROM recording_tests WHERE recording_id = ? ORDER BY id DESC LIMIT 1",
+            (r["id"],),
+        ).fetchone()
+        tm = _tmdb_ref(r)
+        rec_items.append(
+            {
+                "r": r,
+                "ch": BY_KEY.get(r["channel"]),
+                "size": size,
+                "test": test,
+                "en": tm and tm["name"],
+                "tmdb_url": tm and tm["url"],
+            }
+        )
+
+    latest = conn.execute("SELECT max(last_seen) FROM epg_programmes").fetchone()[0]
+    streams = dict(
+        conn.execute("SELECT channel, count(*) FROM channel_streams GROUP BY channel").fetchall()
+    )
+    return render(
+        request,
+        conn,
+        "guide.html",
+        rows=rows,
+        recs=rec_items,
+        days=days,
+        day=day,
+        ch=ch,
+        all=all,
+        channels=CHANNELS,
+        streams=streams,
+        connections=epg.connections(conn),
+        latest=latest,
+        refreshing=jobs.pending(conn, "epg", "repeat", False),
+        here=str(request.url.path) + (f"?{request.url.query}" if request.url.query else ""),
+        record_wanted=settings.record_wanted,
+        record_test_before=settings.record_test_before_s,
+        pad=(settings.record_pad_before_s // 60, settings.record_pad_after_s // 60),
+    )
+
+
+@router.post("/guide/refresh")
+def guide_refresh(conn: sqlite3.Connection = Conn, back_to: str = Form("/guide")):
+    if not jobs.pending(conn, "epg", "repeat", False):
+        jobs.enqueue(conn, "epg", {"repeat": False})
+    return back(_local_back(back_to), "Reading the guide again; reload in a minute.")
+
+
+@router.post("/guide/{pid}/record")
+def guide_record(
+    request: Request, pid: int, conn: sqlite3.Connection = Conn, back_to: str = Form("/guide")
+):
+    from . import epg
+
+    try:
+        _, warnings = epg.schedule(conn, request.app.state.settings, pid, decided_by="user")
+    except epg.ScheduleError as e:
+        return _redirect_msg(back_to, f"Can't record it: {e}.")
+    p = epg.programme(conn, pid)
+    msg = f"{p['title']} will be recorded."
+    if warnings:
+        msg += " Note: " + "; ".join(warnings) + "."
+    return _redirect_msg(back_to, msg)
+
+
+@router.post("/guide/{pid}/kind")
+def guide_kind(
+    request: Request,
+    pid: int,
+    conn: sqlite3.Connection = Conn,
+    kind: str = Form(...),
+    back_to: str = Form("/guide"),
+):
+    """Set by hand whether a title is a film or a series (kinds.py)."""
+    from . import epg, kinds
+    from .matcher import Matcher
+
+    p = epg.programme(conn, pid)
+    if p is None or kind not in ("movie", "series"):
+        raise HTTPException(404, "no such programme")
+    k = p["show_key"] or kinds.key(p["title"], p["original_title"])
+    kinds.set_by_hand(conn, k, kind)
+    epg.skip_series(conn)
+    settings = request.app.state.settings
+    if kind == "movie" and request.app.state.tmdb is not None:
+        now = int(time.time())
+        epg.match_films(conn, Matcher(conn, request.app.state.tmdb), now - 6 * 3600)
+        if settings.record_wanted:
+            epg.auto_schedule(conn, settings, now)
+    what = "a film" if kind == "movie" else "a series"
+    return _redirect_msg(back_to, f"{p['title']} is now {what}, for every airing.")
+
+
+@router.post("/recordings/{rid}/test")
+def recording_test(rid: int, conn: sqlite3.Connection = Conn, back_to: str = Form("/guide")):
+    r = conn.execute(
+        """SELECT r.status, p.channel FROM recordings r
+           JOIN epg_programmes p ON p.id = r.programme_id WHERE r.id = ?""",
+        (rid,),
+    ).fetchone()
+    if r is None:
+        raise HTTPException(404, "no such recording")
+    busy = conn.execute(
+        """SELECT 1 FROM recording_tests WHERE recording_id = ?
+           AND status IN ('queued', 'running')""",
+        (rid,),
+    ).fetchone()
+    if not busy:
+        with conn:
+            conn.execute(
+                "INSERT INTO recording_tests (recording_id, channel, requested_by)"
+                " VALUES (?, ?, 'user')",
+                (rid, r["channel"]),
+            )
+    return _redirect_msg(
+        back_to, "Testing the channel: a 20 s clip, ready in about half a minute. Reload to see it."
+    )
+
+
+@router.get("/tests/{tid}/{what}")
+def test_file(request: Request, tid: int, what: str, conn: sqlite3.Connection = Conn):
+    t = conn.execute("SELECT * FROM recording_tests WHERE id = ?", (tid,)).fetchone()
+    path = t and {"thumb.jpg": t["thumb_path"], "clip.ts": t["clip_path"]}.get(what)
+    root = request.app.state.settings.tests_dir.resolve()
+    if not path or not Path(path).is_file() or Path(path).resolve().parent != root:
+        raise HTTPException(404, "that test clip has been cleaned up")
+    media = "image/jpeg" if what == "thumb.jpg" else "video/mp2t"
+    return FileResponse(
+        path, media_type=media, filename=None if media == "image/jpeg" else f"test-{tid}.ts"
+    )
+
+
+@router.post("/recordings/{rid}/cancel")
+def recording_cancel(rid: int, conn: sqlite3.Connection = Conn, back_to: str = Form("/guide")):
+    from . import epg
+
+    r = conn.execute("SELECT status FROM recordings WHERE id = ?", (rid,)).fetchone()
+    if r is None:
+        raise HTTPException(404, "no such recording")
+    epg.cancel(conn, rid)
+    msg = (
+        "Stopping it; what was recorded so far is filed."
+        if r["status"] == "recording"
+        else "Recording cancelled. The app won't schedule this film again by itself."
+    )
+    return _redirect_msg(back_to, msg)
+
+
+def _redirect_msg(back_to: str | None, msg: str) -> RedirectResponse:
+    url = _local_back(back_to)
+    sep = "&" if "?" in url else "?"
+    # Drop an old msg so they don't pile up.
+    if "msg=" in url:
+        from urllib.parse import parse_qsl, urlsplit
+
+        u = urlsplit(url)
+        q = [(k, v) for k, v in parse_qsl(u.query) if k != "msg"]
+        url = u.path + (f"?{urlencode(q)}" if q else "")
+        sep = "&" if q else "?"
+    return RedirectResponse(f"{url}{sep}{urlencode({'msg': msg})}", status_code=303)
+
+
+# ---- sources (M3U stream playlists) ---------------------------------------------------
+
+
+def _source_link(url: str) -> str:
+    url = url.strip()
+    if not url:
+        raise ValueError("enter an M3U playlist URL or local path")
+    return url
+
+
+def _run_test(request: Request, conn: sqlite3.Connection, sid: int) -> str:
+    """Test a stream source and keep the result; save its streams when it found any."""
+    from . import streams
+
+    src = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (sid,)).fetchone()
+    rec = request.app.state.recorder
+    busy = rec.in_use().get(sid, 0) if rec else 0
+    play = busy < src["max_connections"]
+    res = streams.test(src, play=play)
+    lines = list(res.lines)
+    if not play:
+        lines.append("playback not tried: its connections are recording")
+    with conn:
+        conn.execute(
+            """UPDATE iptv_sources SET checked_at = unixepoch(), check_ok = ?, check_note = ?,
+                   expires_at = coalesce(?, expires_at),
+                   max_connections = coalesce(?, max_connections) WHERE id = ?""",
+            (int(res.ok or (not play and bool(res.streams))), " · ".join(lines),
+             res.expires_at, res.max_connections, sid),
+        )  # fmt: skip
+    if res.streams:
+        streams.save_streams(conn, sid, res.streams)
+    return f"{src['name']}: " + " · ".join(lines) + "."
+
+
+@router.get("/sources", response_class=HTMLResponse)
+def sources_page(request: Request, conn: sqlite3.Connection = Conn):
+    from . import streams
+    from .channels import CHANNELS
+
+    rows = conn.execute("SELECT * FROM iptv_sources ORDER BY enabled DESC, priority, id").fetchall()
+    counts_ = {
+        (r["source_id"], r["channel"]): r["n"]
+        for r in conn.execute(
+            "SELECT source_id, channel, count(*) AS n FROM channel_streams GROUP BY 1, 2"
+        )
+    }
+    names = {}
+    for r in conn.execute("SELECT * FROM channel_streams ORDER BY priority, name"):
+        names.setdefault((r["source_id"], r["channel"]), []).append(r["name"])
+    rec = request.app.state.recorder
+    in_use = rec.in_use() if rec else {}
+    items = [
+        {"s": r, "link": streams.masked(r["m3u_url"]), "in_use": in_use.get(r["id"], 0)}
+        for r in rows
+    ]
+    total = sum(r["max_connections"] for r in rows if r["enabled"])
+    return render(
+        request, conn, "sources.html",
+        items=items, channels=CHANNELS, counts_=counts_, names=names, total=total,
+        now_ts=int(time.time()),
+    )  # fmt: skip
+
+
+@router.post("/sources")
+def source_add(
+    request: Request,
+    conn: sqlite3.Connection = Conn,
+    name: str = Form(...),
+    playlist: str = Form(""),
+    url: str = Form(""),
+    max_connections: int = Form(1),
+    priority: int | None = Form(None),
+):
+    name = name.strip()
+    try:
+        link = _source_link(playlist or url)
+    except ValueError as e:
+        return back("/sources", f"Not added: {e}.")
+    if not name:
+        return back("/sources", "Not added: give it a name.")
+    if conn.execute("SELECT 1 FROM iptv_sources WHERE name = ?", (name,)).fetchone():
+        return back("/sources", f"Not added: there is already a source called {name}.")
+    if priority is None:
+        priority = conn.execute(
+            "SELECT coalesce(max(priority), 0) + 1 FROM iptv_sources"
+        ).fetchone()[0]
+    with conn:
+        sid = conn.execute(
+            """INSERT INTO iptv_sources (name, m3u_url, kind, max_connections, priority,
+                   enabled, created_at) VALUES (?, ?, 'm3u', ?, ?, 1, unixepoch())""",
+            (name, link, max(1, max_connections), priority),
+        ).lastrowid
+    msg = "Added. " + _run_test(request, conn, sid)
+    return back("/sources", msg)
+
+
+@router.post("/sources/{sid}/test")
+def source_test(request: Request, sid: int, conn: sqlite3.Connection = Conn):
+    if not conn.execute("SELECT 1 FROM iptv_sources WHERE id = ?", (sid,)).fetchone():
+        raise HTTPException(404, "no such source")
+    return back("/sources", _run_test(request, conn, sid))
+
+
+@router.post("/sources/{sid}/edit")
+def source_edit(
+    sid: int,
+    conn: sqlite3.Connection = Conn,
+    name: str = Form(...),
+    url: str = Form(""),
+    max_connections: int = Form(1),
+    priority: int = Form(1),
+    enabled: str | None = Form(None),
+):
+    src = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (sid,)).fetchone()
+    if src is None:
+        raise HTTPException(404, "no such source")
+    link = src["m3u_url"]
+    try:
+        if url.strip():
+            link = _source_link(url)
+    except ValueError as e:
+        return back("/sources", f"Not saved: {e}.")
+    name = name.strip() or src["name"]
+    clash = conn.execute(
+        "SELECT 1 FROM iptv_sources WHERE name = ? AND id <> ?", (name, sid)
+    ).fetchone()
+    if clash:
+        return back("/sources", f"Not saved: there is already a source called {name}.")
+    with conn:
+        conn.execute(
+            """UPDATE iptv_sources SET name = ?, m3u_url = ?, max_connections = ?,
+                   priority = ?, enabled = ? WHERE id = ?""",
+            (name, link, max(1, max_connections), priority, int(bool(enabled)), sid),
+        )
+    msg = "Saved." if link == src["m3u_url"] else "Saved. Test it to read the new link's channels."
+    return back("/sources", msg)
+
+
+@router.post("/sources/{sid}/delete")
+def source_delete(sid: int, conn: sqlite3.Connection = Conn):
+    with conn:
+        r = conn.execute("DELETE FROM iptv_sources WHERE id = ? RETURNING name", (sid,)).fetchone()
+    return back("/sources", f"Removed {r['name']}." if r else "Already gone.")
+
+
+# ---- trim ---------------------------------------------------------------------------
+
+
+@router.get("/trim", response_class=HTMLResponse)
+def trim_page(request: Request, conn: sqlite3.Connection = Conn):
+    rows = conn.execute(
+        """SELECT c.*, t.title_sq, t.title_en, t.original_title, t.year AS t_year, t.poster_url,
+                  t.kind AS t_kind
+           FROM copies c LEFT JOIN titles t ON t.id = c.title_id
+           WHERE c.needs_trim = 1 ORDER BY c.added_at DESC"""
+    ).fetchall()
+    waiting = trim.pending(conn)
+    autos = {r["copy_id"]: r for r in conn.execute("SELECT * FROM auto_trims").fetchall()}
+    items = []
+    for c in rows:
+        r = trim.recording_for(conn, c)
+        items.append(
+            {
+                "c": c,
+                "name": copy_name(c),
+                "rec": r,
+                "auto": autos.get(c["id"]),
+                "job": waiting.get(c["id"]),
+                "job_payload": json.loads(waiting[c["id"]]["payload"])
+                if c["id"] in waiting
+                else None,
+            }
+        )
+    done = conn.execute(
+        """SELECT a.*, c.duration_s, c.title_id, c.path, c.dub_label, c.health, t.title_sq,
+                  t.title_en, t.original_title, t.year AS t_year, t.poster_url, t.kind AS t_kind
+           FROM auto_trims a JOIN copies c ON c.id = a.copy_id
+           LEFT JOIN titles t ON t.id = c.title_id
+           WHERE a.status = 'applied' AND c.needs_trim = 0
+             AND a.created_at > unixepoch() - 14 * 86400
+           ORDER BY a.created_at DESC"""
+    ).fetchall()
+    recent = [{"a": a, "name": copy_name(a)} for a in done]
+    return render(request, conn, "trim.html", items=items, recent=recent)
+
+
+@router.get("/trim/{copy_id}", response_class=HTMLResponse)
+def trim_edit(
+    request: Request,
+    copy_id: int,
+    start: str = "",
+    end: str = "",
+    sc: float | None = None,
+    ec: float | None = None,
+    ss: float = 30,
+    es: float = 60,
+    conn: sqlite3.Connection = Conn,
+):
+    c = conn.execute(
+        """SELECT c.*, t.title_sq, t.title_en, t.original_title, t.year AS t_year,
+                  t.kind AS t_kind
+           FROM copies c LEFT JOIN titles t ON t.id = c.title_id WHERE c.id = ?""",
+        (copy_id,),
+    ).fetchone()
+    if c is None:
+        raise HTTPException(404, "no such copy")
+    dur = float(c["duration_s"] or 0)
+    s0, e0 = trim.suggest(conn, c)
+    auto = conn.execute("SELECT * FROM auto_trims WHERE copy_id = ?", (copy_id,)).fetchone()
+    if auto is not None and auto["status"] == "unsure":
+        # Auto-trim's guess beats the guide's, even when it wasn't sure enough to cut.
+        s0 = auto["start_s"] if auto["start_s"] is not None else s0
+        e0 = auto["end_s"] if auto["end_s"] is not None else e0
+    st = _parse_clock(start)
+    en = _parse_clock(end)
+    st = s0 if st is None else min(st, dur)
+    en = e0 if en is None else min(en, dur)
+    sc = st if sc is None else sc
+    ec = en if ec is None else ec
+    job = trim.pending(conn).get(copy_id)
+    return render(
+        request,
+        conn,
+        "trim_edit.html",
+        c=c,
+        name=copy_name(c),
+        what="episode" if c["t_kind"] in ("episode", "show") else "film",
+        rec=trim.recording_for(conn, c),
+        on_disk=Path(c["path"]).exists(),
+        start=st,
+        end=en,
+        suggested=(s0, e0),
+        sc=sc,
+        ec=ec,
+        ss=ss,
+        es=es,
+        start_strip=trim.strip(sc, ss, dur),
+        end_strip=trim.strip(ec, es, dur),
+        job=job,
+        auto=auto,
+    )
+
+
+@router.get("/copies/{copy_id}/frame")
+def copy_frame(request: Request, copy_id: int, t: float, conn: sqlite3.Connection = Conn):
+    c = conn.execute("SELECT path FROM copies WHERE id = ?", (copy_id,)).fetchone()
+    if c is None or not Path(c["path"]).is_file():
+        raise HTTPException(404, "no such copy")
+    cache = request.app.state.settings.frames_dir / str(copy_id)
+    out = trim.frame(Path(c["path"]), max(0.0, t), cache)
+    if out is None:
+        raise HTTPException(404, "no frame there")
+    return FileResponse(out, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+
+
+@router.post("/trim/{copy_id}")
+def trim_queue(
+    copy_id: int,
+    start: str = Form(""),
+    end: str = Form(""),
+    conn: sqlite3.Connection = Conn,
+):
+    st, en = _parse_clock(start), _parse_clock(end)
+    here = f"/trim/{copy_id}"
+    if st is None or en is None:
+        return back(here, "Write the times as h:mm:ss, for example 0:05:12.", start=start, end=end)
+    try:
+        trim.queue(conn, copy_id, st, en)
+    except trim.TrimError as e:
+        return back(here, f"Not queued: {e}.", start=start, end=end)
+    return back("/trim", f"Trim queued: keep {_clock(st)} to {_clock(en)}.")
+
+
+@router.post("/trim/{copy_id}/undo")
+def trim_undo(request: Request, copy_id: int, conn: sqlite3.Connection = Conn):
+    """Put back the untrimmed file of an automatic trim; the copy goes back on the
+    queue and auto-trim leaves it alone from then on."""
+    a = conn.execute("SELECT * FROM auto_trims WHERE copy_id = ?", (copy_id,)).fetchone()
+    c = conn.execute("SELECT * FROM copies WHERE id = ?", (copy_id,)).fetchone()
+    if a is None or c is None or a["status"] != "applied":
+        return back("/trim", "There's no automatic trim to undo for that copy.")
+    old = Path(a["untrimmed_path"] or "")
+    if not a["untrimmed_path"] or not old.exists():
+        return back("/trim", "The untrimmed file isn't in trash any more, so it can't be put back.")
+    dest = Path(c["path"])
+    ing = _ingester(request, conn)
+    if dest.exists():
+        ing._to_trash(dest)
+    shutil.move(str(old), dest)
+    try:
+        p = media.probe(dest)
+        dur = p.duration_s
+    except media.ProbeError:
+        dur = c["duration_s"]
+    with conn:
+        conn.execute(
+            "UPDATE copies SET needs_trim = 1, duration_s = ?, size_bytes = ? WHERE id = ?",
+            (dur, dest.stat().st_size, copy_id),
+        )
+        conn.execute("UPDATE auto_trims SET status = 'undone' WHERE copy_id = ?", (copy_id,))
+    shutil.rmtree(request.app.state.settings.frames_dir / str(copy_id), ignore_errors=True)
+    return back(
+        f"/trim/{copy_id}", "Put back untrimmed. Trim it by hand: auto-trim learns from it."
+    )
+
+
+@router.post("/trim/{copy_id}/skip")
+def trim_skip(copy_id: int, conn: sqlite3.Connection = Conn):
+    with conn:
+        conn.execute("UPDATE copies SET needs_trim = 0 WHERE id = ?", (copy_id,))
+        conn.execute(
+            """DELETE FROM jobs WHERE type = 'trim' AND status IN ('queued', 'failed')
+               AND json_extract(payload, '$.copy_id') = ?""",
+            (copy_id,),
+        )
+    return back("/trim", "Left as it is and taken off the trim queue.")
+
+
+# ---- series -------------------------------------------------------------------------
+
+
+def _ingester(request: Request, conn: sqlite3.Connection) -> Ingester:
+    """For quick file moves from a page (no language check, so no Whisper)."""
+    return Ingester(
+        request.app.state.settings,
+        conn,
+        Matcher(conn, request.app.state.tmdb),
+        None,
+        refresh=request.app.state.refresh,
+    )
+
+
+def _back_series(url: str | None) -> str:
+    return url if url and url.startswith(("/shows", "/guide", "/episodes")) else "/shows"
+
+
+@router.get("/shows", response_class=HTMLResponse)
+def shows_page(request: Request, all: int = 0, conn: sqlite3.Connection = Conn):  # noqa: A002
+    from . import series
+
+    settings = request.app.state.settings
+    now = int(time.time())
+    followed = []
+    for t in series.followed(conn):
+        have, total = series.progress(conn, t["id"])
+        nxt = conn.execute(
+            """SELECT min(p.start) FROM recordings r JOIN epg_programmes p ON p.id = r.programme_id
+               JOIN shows s ON s.key = p.show_key
+               WHERE s.title_id = ? AND r.status = 'scheduled' AND p.start > ?""",
+            (t["id"], now),
+        ).fetchone()[0]
+        waiting = conn.execute(
+            "SELECT count(*) FROM copies WHERE title_id = ? AND needs_episode = 1", (t["id"],)
+        ).fetchone()[0]
+        followed.append(
+            {
+                "t": t,
+                "have": have,
+                "total": total,
+                "cap": series.cap_text(series.daily_cap(t["max_per_day"], settings)),
+                "next": nxt,
+                "waiting": waiting,
+            }
+        )
+    ids = {f["t"]["id"] for f in followed}
+    where = "" if all else " WHERE animated = 1 AND year < ?"
+    params = () if all else (settings.year_cutoff,)
+    guide_shows = [
+        r
+        for r in conn.execute(f"SELECT * FROM shows{where} ORDER BY year, title", params)
+        if r["title_id"] not in ids
+    ]
+    return render(
+        request,
+        conn,
+        "shows.html",
+        followed=followed,
+        guide_shows=guide_shows,
+        all=all,
+        cap=settings.series_max_per_day,
+        cutoff=settings.year_cutoff,
+    )
+
+
+@router.post("/shows/follow")
+def shows_follow(
+    request: Request,
+    key: str = Form(""),
+    tmdb: str = Form(""),
+    back_to: str = Form("/shows"),
+    conn: sqlite3.Connection = Conn,
+):
+    from . import epg, series
+
+    row = conn.execute("SELECT * FROM shows WHERE key = ?", (key,)).fetchone() if key else None
+    tv_id = series.parse_tv_ref(tmdb) if tmdb.strip() else None
+    if row is None and tv_id is None:
+        return back(_back_series(back_to), "Pick a show from the guide, or give a TMDB TV id.")
+    try:
+        sid = series.follow(
+            conn, request.app.state.tmdb, title=row["title"] if row else None, tv_id=tv_id
+        )
+    except series.SeriesError as e:
+        return back(_back_series(back_to), f"Not followed: {e}.")
+    except Exception as e:  # noqa: BLE001
+        return back(_back_series(back_to), f"TMDB didn't answer: {e}.")
+    n = len(epg.auto_schedule_episodes(conn, request.app.state.settings))
+    t = conn.execute("SELECT * FROM titles WHERE id = ?", (sid,)).fetchone()
+    have, total = series.progress(conn, sid)
+    return back(
+        _back_series(back_to),
+        f"Following {display_title(t)}: {total} episodes on TMDB, {have} owned,"
+        f" {n} airings scheduled.",
+    )
+
+
+@router.post("/shows/{show_id}/unfollow")
+def shows_unfollow(show_id: int, back_to: str = Form("/shows"), conn: sqlite3.Connection = Conn):
+    from . import series
+
+    series.unfollow(conn, show_id)
+    return back(_back_series(back_to), "No longer following; its files stay.")
+
+
+@router.post("/shows/{show_id}/per-day")
+def shows_per_day(
+    request: Request, show_id: int, per_day: str = Form(""), conn: sqlite3.Connection = Conn
+):
+    """A show's daily cap on unnumbered airings; blank: the setting (every airing)."""
+    from . import epg, series
+
+    settings = request.app.state.settings
+    cap = max(0, min(int(per_day), 12)) if per_day.strip().isdigit() else None
+    with conn:
+        conn.execute("UPDATE series_follow SET max_per_day = ? WHERE title_id = ?", (cap, show_id))
+    epg.auto_schedule_episodes(conn, settings)
+    what = series.cap_text(series.daily_cap(cap, settings))
+    return back(f"/shows/{show_id}", f"Unnumbered airings: {what}.")
+
+
+@router.get("/shows/{show_id}", response_class=HTMLResponse)
+def show_page(request: Request, show_id: int, conn: sqlite3.Connection = Conn):
+    from . import series
+
+    t = conn.execute("SELECT * FROM titles WHERE id = ? AND kind = 'show'", (show_id,)).fetchone()
+    if t is None:
+        raise HTTPException(404, "no such show")
+    f = conn.execute("SELECT * FROM series_follow WHERE title_id = ?", (show_id,)).fetchone()
+    copies: dict[int, list] = {}
+    for c in conn.execute(
+        """SELECT ce.title_id AS ep_id, c.* FROM copy_episodes ce JOIN copies c
+           ON c.id = ce.copy_id ORDER BY c.id"""
+    ):
+        copies.setdefault(c["ep_id"], []).append(c)
+    seasons: dict[int, list] = {}
+    for e in series.episodes(conn, show_id):
+        seasons.setdefault(e["season"], []).append({"e": e, "copies": copies.get(e["id"], [])})
+    waiting = conn.execute(
+        "SELECT * FROM copies WHERE title_id = ? AND needs_episode = 1 ORDER BY added_at",
+        (show_id,),
+    ).fetchall()
+    have, total = series.progress(conn, show_id)
+    return render(
+        request,
+        conn,
+        "show.html",
+        t=t,
+        follow=f,
+        cap=f["max_per_day"] if f else None,
+        cap_text=series.cap_text(
+            series.daily_cap(f["max_per_day"] if f else None, request.app.state.settings)
+        ),
+        seasons=sorted(seasons.items(), key=lambda kv: (kv[0] == 0, kv[0])),
+        waiting=waiting,
+        have=have,
+        total=total,
+    )
+
+
+@router.get("/episodes", response_class=HTMLResponse)
+def episodes_page(request: Request, conn: sqlite3.Connection = Conn):
+    rows = conn.execute(
+        """SELECT c.*, t.title_sq, t.title_en, t.original_title, t.poster_url
+           FROM copies c JOIN titles t ON t.id = c.title_id
+           WHERE c.needs_episode = 1 ORDER BY c.added_at DESC"""
+    ).fetchall()
+    items = [{"c": c, "name": display_title(c), "rec": trim.recording_for(conn, c)} for c in rows]
+    return render(request, conn, "episodes.html", items=items)
+
+
+@router.get("/episodes/{copy_id}", response_class=HTMLResponse)
+def episode_identify(
+    request: Request, copy_id: int, at: float | None = None, conn: sqlite3.Connection = Conn
+):
+    from . import series
+    from .ingest import show_of_copy
+
+    c = conn.execute("SELECT * FROM copies WHERE id = ?", (copy_id,)).fetchone()
+    if c is None:
+        raise HTTPException(404, "no such copy")
+    show_id = show_of_copy(conn, c)
+    if show_id is None:
+        raise HTTPException(404, "not an episode recording")
+    t = conn.execute("SELECT * FROM titles WHERE id = ?", (show_id,)).fetchone()
+    rec = trim.recording_for(conn, c)
+    dur = float(c["duration_s"] or 0)
+    s0, e0 = trim.suggest(conn, c)
+    step = max(5.0, (e0 - s0) / (trim.FRAMES - 1)) if e0 > s0 else max(5.0, dur / trim.FRAMES)
+    centre = at if at is not None else (s0 + e0) / 2
+    current = {r[0] for r in conn.execute(
+        "SELECT title_id FROM copy_episodes WHERE copy_id = ?", (copy_id,)
+    )}  # fmt: skip
+    seasons: dict[int, list] = {}
+    for e in series.episodes(conn, show_id):
+        seasons.setdefault(e["season"], []).append(e)
+    return render(
+        request,
+        conn,
+        "episode_identify.html",
+        c=c,
+        t=t,
+        name=display_title(t),
+        rec=rec,
+        on_disk=Path(c["path"]).exists(),
+        times=trim.strip(centre, step, dur),
+        step=step,
+        seasons=sorted(seasons.items(), key=lambda kv: (kv[0] == 0, kv[0])),
+        current=current,
+    )
+
+
+@router.post("/episodes/{copy_id}")
+async def episode_identify_post(request: Request, copy_id: int, conn: sqlite3.Connection = Conn):
+    form = await request.form()
+    ids = [int(v) for v in form.getlist("episode") if str(v).isdigit()]
+    try:
+        dest = _ingester(request, conn).identify(copy_id, ids)
+    except IngestError as e:
+        return back(f"/episodes/{copy_id}", f"Not filed: {e}")
+    return back("/episodes", f"Filed as {dest.stem}.")
+
+
+@router.post("/episodes/{copy_id}/discard")
+def episode_discard(
+    request: Request, copy_id: int, why: str = Form("have"), conn: sqlite3.Connection = Conn
+):
+    try:
+        _ingester(request, conn).discard_episode(copy_id, have_it=why == "have")
+    except IngestError as e:
+        return back(f"/episodes/{copy_id}", f"Not removed: {e}")
+    msg = (
+        "Moved to trash. Its audio is kept, so the next airing of it is skipped."
+        if why == "have"
+        else "Moved to trash."
+    )
+    return back("/episodes", msg)
+
+
+# ---- airing history -----------------------------------------------------------------
+
+
+@router.get("/aired", response_class=HTMLResponse)
+def aired_page(
+    request: Request, kind: str = "", sort: str = "last", conn: sqlite3.Connection = Conn
+):
+    from . import aired
+    from .channels import BY_KEY
+
+    settings = request.app.state.settings
+    now = int(time.time())
+    items = aired.history(conn, settings.year_cutoff, now)
+    if kind in ("film", "show"):
+        items = [a for a in items if a.kind == kind]
+    if sort == "quiet":  # longest since it last aired first
+        items.sort(key=lambda a: (a.last is None, a.last or 0))
+    elif sort == "most":
+        items.sort(key=lambda a: (-a.count, -(a.last or 0)))
+    names = {k: c.name for k, c in BY_KEY.items()}
+    return render(
+        request,
+        conn,
+        "aired.html",
+        items=items,
+        kind=kind,
+        sort=sort,
+        since=aired.since(conn),
+        cutoff=settings.year_cutoff,
+        ch=lambda key: names.get(key, key),
+        now=now,
+    )

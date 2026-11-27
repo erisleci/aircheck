@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}{{ r.title_sq or r.title_en }}{% endblock %}
+{% block body %}
+<div style="display:flex;gap:20px;flex-wrap:wrap">
+  {% if poster %}<img class="poster big" src="{{ poster }}" alt="">{% endif %}
+  <div style="flex:1;min-width:260px">
+    <h1>{{ r.title_sq or r.title_en }}{% if r.year %} <span class="muted">({{ r.year }})</span>{% endif %}</h1>
+    <p class="sub">{{ r.title_en }}{% if r.original_title and r.original_title != r.title_en %} · {{ r.original_title }}{% endif %}</p>
+    <div class="chips" style="margin-bottom:14px">
+      <span class="chip st-{{ st.state }}">{{ states[st.state] }}</span>
+      {% if r.status %}<span class="chip">{{ r.status }}</span>{% endif %}
+      {% for c in categories %}<span class="chip">{{ c }}</span>{% endfor %}
+    </div>
+    <div class="card" style="padding:14px">
+    <dl class="facts">
+      {% if r.genres %}<dt>Genres</dt><dd>{{ r.genres }}</dd>{% endif %}
+      {% if r.runtime %}<dt>Runtime</dt><dd>{{ r.runtime }}</dd>{% endif %}
+      {% if r.release_dates %}<dt>Released</dt><dd>{{ r.release_dates }}</dd>{% endif %}
+      {% if r.used_titles %}<dt>Titles used</dt><dd>{{ r.used_titles }}</dd>{% endif %}
+      <dt>Film</dt><dd>{% if t %}{{ t.title_en }} ({{ t.year }}){% if t.tmdb_id %} · <a href="https://www.themoviedb.org/movie/{{ t.tmdb_id }}" target="_blank" rel="noopener">TMDB</a>{% endif %} · <a href="/match/ref/{{ r.id }}">wrong film?</a>{% else %}not matched · <a href="/match/ref/{{ r.id }}">find it</a>{% endif %}</dd>
+      {% if t %}<dt>Wanted</dt><dd>{{ 'yes' if not reason else reason }}</dd>{% endif %}
+      {% if st.copies %}<dt>We have</dt><dd>{% for c in st.copies %}<a href="/copies/{{ c.id }}">{{ c.dub_label }}{% if c.height %} · {{ c.height }}p{% endif %}</a>{{ ', ' if not loop.last }}{% endfor %}</dd>{% endif %}
+      {% if st.posts %}<dt>On sites</dt><dd>{% for p in st.posts %}<a href="{{ p.url }}" target="_blank" rel="noopener">{{ p.site }}</a> ({{ p.dub_label or 'dub?' }}, {{ p.status }}){{ ', ' if not loop.last }}{% endfor %}</dd>{% endif %}
+      <dt>Sources</dt><dd class="small">{% for ref in refs %}<a href="{{ ref.url }}" target="_blank" rel="noopener">{{ ref.source }}</a>{{ ' · ' if not loop.last }}{% endfor %}</dd>
+    </dl>
+    </div>
+  </div>
+</div>
+
+{% for x in dubs %}{% set d = x.d %}
+<h2>{{ d.studio or 'Dub' }}{% if d.studio_source == 'cast' %} <span class="muted small" style="font-weight:400">(studio inferred from the voices)</span>{% elif not d.studio %} <span class="muted small" style="font-weight:400">(studio not given)</span>{% endif %}
+  {% if x.state %}<span class="chip st-{{ x.state }}" style="font-weight:400">{{ 'in the library' if x.state == 'have' else 'queued' }}</span>{% endif %}
+  <span class="muted small" style="font-weight:400">from {% for src in x.sources %}<a href="{{ x.urls[loop.index0] }}" target="_blank" rel="noopener">{{ src }}</a>{{ ', ' if not loop.last }}{% endfor %}</span></h2>
+{% if x.cast %}
+<div class="people">
+  {% for c in x.cast %}
+  <div class="person">
+    {% if c.photo %}<img src="/archive/file/{{ c.photo|urlencode }}" alt="" loading="lazy">{% else %}<div class="ph"></div>{% endif %}
+    <div><div>{% if c.person_id %}<a href="/archive/person/{{ c.person_id }}">{{ c.name }}</a>{% else %}{{ c.name }}{% endif %}</div>
+      {% if c.role %}<div class="muted small">{{ c.role }}</div>{% endif %}</div>
+  </div>
+  {% endfor %}
+</div>
+{% else %}<p class="muted">No voice cast in the archive.</p>{% endif %}
+{% if x.crew %}<p class="small" style="margin-top:12px">{% for c in x.crew %}<b>{{ c.role }}</b>: {{ c.name }}{{ ' · ' if not loop.last }}{% endfor %}</p>{% endif %}
+{% if x.songs %}<p class="small"><b>Songs</b>: {{ x.songs|join('; ') }}</p>{% endif %}
+{% endfor %}
+
+{% if trivia %}
+<h2>Trivia</h2>
+<ul>{% for tr in trivia %}<li>{{ tr }}</li>{% endfor %}</ul>
+{% endif %}
+{% endblock %}

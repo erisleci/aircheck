@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Find the film{% endblock %}
+{% block body %}
+<h1>Find the film</h1>
+<p class="sub">
+{% if kind == 'site' %}
+  Post: <b>{{ row.title_sq or row.title_en }}</b>{% if row.title_sq and row.title_en %} · {{ row.title_en }}{% endif %}{% if row.year %} · {{ row.year }}{% endif %}
+  · <a href="{{ row.url }}" target="_blank" rel="noopener">open post</a>
+{% elif kind == 'ref' %}
+  Archive: <b>{{ row.title_sq }}</b> · {{ row.title_en }} · {{ row.year }}{% if row.original_title %} · {{ row.original_title }}{% endif %}
+  · <a href="/archive/{{ row.id }}">archive page</a>
+{% else %}
+  File: <b>{{ row.path.rsplit('/', 1)[-1] }}</b>
+{% endif %}
+</p>
+<form class="search" method="get">
+  <input type="search" name="q" value="{{ text }}" placeholder="Title in any language, a TMDB ID or link">
+  <input type="number" name="year" value="{{ year or '' }}" placeholder="Year" style="width:90px;flex:none">
+  <button>Search</button>
+</form>
+<p class="muted small" style="margin-top:-8px">The year narrows TMDB's search a lot; clear it to search every year.</p>
+{% if error %}<div class="msg">{{ error }}</div>{% endif %}
+<div class="grid">
+{% for m in results %}
+  <form class="card pick" method="post">
+    <input type="hidden" name="tmdb_id" value="{{ m.tmdb_id }}">
+    {% if m.poster_url %}<img src="{{ m.poster_url }}" alt="" loading="lazy">{% else %}<img alt="">{% endif %}
+    <div class="title small">{{ m.title }}{% if m.year %} ({{ m.year }}){% endif %}</div>
+    {% if m.original_title and m.original_title != m.title %}<div class="muted small">{{ m.original_title }}</div>{% endif %}
+    <div class="small {{ '' if m.animated else 'muted' }}">{{ 'Animated' if m.animated else 'Not animated' }} · <a href="https://www.themoviedb.org/movie/{{ m.tmdb_id }}" target="_blank" rel="noopener">TMDB</a></div>
+    <button class="primary">This one</button>
+  </form>
+{% else %}
+  {% if text and not error %}<div class="empty">No results for "{{ text }}". Try the English or original title.</div>{% endif %}
+{% endfor %}
+</div>
+<h2>Or enter a TMDB ID or link</h2>
+<form method="get" class="actions">
+  <input type="hidden" name="year" value="">
+  <input type="text" name="q" placeholder="10681, 10681-wall-e or the TMDB link" required style="flex:1;max-width:420px">
+  <button>Look it up</button>
+</form>
+<p class="muted small">Pasting the whole link works, e.g. themoviedb.org/movie/<b>10681</b>-wall-e. You see the film before picking it. Films only: a themoviedb.org/<b>tv</b>/ link is a series, which the app doesn't archive yet.</p>
+{% endblock %}

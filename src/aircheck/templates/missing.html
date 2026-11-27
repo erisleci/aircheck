@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Missing{% endblock %}
+{% macro row(x, kind) %}{% set r = x.r %}
+  <div class="row">
+    <div class="grow">
+      <div class="title">{{ r.t_sq or r.title_sq or r.t_en or r.title_en }}{% if r.t_year or r.year %} <span class="muted">({{ r.t_year or r.year }})</span>{% endif %}</div>
+      <div class="muted small">{% if (r.t_sq or r.title_sq) and (r.t_en or r.title_en) %}{{ r.t_en or r.title_en }} · {% endif %}{{ r.site }}{% if r.dub_label %} · {{ r.dub_label }}{% endif %}
+        · <a href="{{ r.url }}" target="_blank" rel="noopener">post</a>
+        {% if x.owned %} · you have: {{ x.owned|join(', ') }}{% endif %}</div>
+    </div>
+    <div class="actions">
+      {% if kind == 'unknown' %}
+      <form class="inline" method="post" action="/copies/{{ x.unknown_copy }}/label">
+        <input type="hidden" name="label" value="{{ r.dub_label }}">
+        <input type="hidden" name="next" value="/missing">
+        <button title="Set your copy's dub to {{ r.dub_label }}">My copy is this dub</button>
+      </form>
+      <a class="btn" href="/copies/{{ x.unknown_copy }}">Your copy</a>
+      {% endif %}
+      {% if r.site in fetchable %}<form class="inline" method="post" action="/site/{{ r.id }}/retry"><button>Try again</button></form>{% endif %}
+    </div>
+  </div>
+{% endmacro %}
+{% block body %}
+<h1>Missing</h1>
+<p class="sub">Wanted films whose post has no video the app can download: only a hosted player, a deleted file, or a site the app can't download from yet. Grab them by hand and drop the file in the inbox.</p>
+
+<h2>Not in the library <span class="badge">{{ sections.none|length }}</span></h2>
+<div class="card list">
+{% for x in sections.none %}{{ row(x, 'none') }}{% else %}<div class="empty">Nothing here.</div>{% endfor %}
+</div>
+
+<h2>You have a copy, dub unknown <span class="badge">{{ sections.unknown|length }}</span></h2>
+<p class="sub">Your copy's dub studio isn't known, so it may already be this dub. If it is, say so and the post drops off.</p>
+<div class="card list">
+{% for x in sections.unknown %}{{ row(x, 'unknown') }}{% else %}<div class="empty">Nothing here.</div>{% endfor %}
+</div>
+
+<h2>You have another dub <span class="badge">{{ sections.other|length }}</span></h2>
+<p class="sub">Every dub studio is archived, so these dubs are still wanted.</p>
+<div class="card list">
+{% for x in sections.other %}{{ row(x, 'other') }}{% else %}<div class="empty">Nothing here.</div>{% endfor %}
+</div>
+{% endblock %}

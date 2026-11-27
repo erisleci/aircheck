@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Shows{% endblock %}
+{% block body %}
+<style>
+.bar { height: 6px; border-radius: 3px; background: var(--chip); overflow: hidden; margin-top: 6px; max-width: 240px; }
+.bar > i { display: block; height: 100%; background: var(--ok); }
+</style>
+<h1>Shows</h1>
+<p class="sub">Follow a show and its episodes are recorded from the TV guide, after the films: every airing the guide numbers (S1E2) that isn't owned yet, and {% if cap is none %}every unnumbered airing the line is free for: the guide can't tell a new episode from a repeat, so repeats are found by their audio and thrown away{% else %}the first {{ cap }} unnumbered airings each day{% endif %}.
+  An unnumbered recording that sounds like one we already have goes to trash; the others wait on the <a href="/episodes">Episodes</a> page for you to name them.</p>
+
+<h2>Following</h2>
+<div class="card list">
+{% for f in followed %}{% set t = f.t %}
+  <div class="row">
+    {% if t.poster_url %}<img class="poster" src="{{ t.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
+    <div class="grow">
+      <div class="title"><a href="/shows/{{ t.id }}">{{ t.title_sq or t.title_en }}</a>
+        {% if t.title_en and t.title_en != t.title_sq %}<span class="muted">· {{ t.title_en }}</span>{% endif %}
+        {% if t.year %}<span class="muted">({{ t.year }})</span>{% endif %}</div>
+      <div class="small muted">{{ f.have }} of {{ f.total }} episodes · {{ f.cap }}
+        {% if f.next %} · next recording {{ when(f.next) }}{% endif %}</div>
+      {% if f.total %}<div class="bar"><i style="width: {{ (100 * f.have / f.total) | round(1) }}%"></i></div>{% endif %}
+      {% if f.waiting %}<div class="chips"><a class="chip" href="/episodes">{{ f.waiting }} to identify</a></div>{% endif %}
+    </div>
+    <div class="actions">
+      <form class="inline" method="post" action="/shows/{{ t.id }}/unfollow"><button>Unfollow</button></form>
+    </div>
+  </div>
+{% else %}
+  <div class="empty">No show followed yet. Pick one below, or from the TV guide (Show cartoons and series too).</div>
+{% endfor %}
+</div>
+
+<h2>In the TV guide</h2>
+<p class="sub">{% if all %}Every show the guide has listed. <a href="/shows">Only animated shows before {{ cutoff }}</a>{% else %}Animated shows that first aired before {{ cutoff }}. <a href="/shows?all=1">Every show</a>{% endif %}</p>
+<div class="card list">
+{% for s in guide_shows %}
+  <div class="row">
+    <div class="grow">
+      <div class="title">{{ s.title }}
+        {% if s.tmdb_name and s.tmdb_name|lower != s.title|lower %}<span class="muted">· {{ s.tmdb_name }}</span>{% endif %}
+        {% if s.year %}<span class="muted">({{ s.year }})</span>{% endif %}</div>
+      <div class="small muted">{{ s.channel }}{% if s.tmdb_id %} · <a href="https://www.themoviedb.org/tv/{{ s.tmdb_id }}" target="_blank" rel="noopener">TMDB ↗</a>{% else %} · not found on TMDB{% endif %}</div>
+    </div>
+    <div class="actions">
+      <form class="inline" method="post" action="/shows/follow">
+        <input type="hidden" name="key" value="{{ s.key }}">
+        {% if not s.tmdb_id %}<input name="tmdb" placeholder="TMDB TV id or link" size="18" required>{% endif %}
+        <button class="primary">+ Follow</button></form>
+    </div>
+  </div>
+{% else %}
+  <div class="empty">The guide hasn't listed any{% if not all %} such{% endif %} show yet.</div>
+{% endfor %}
+</div>
+{% endblock %}

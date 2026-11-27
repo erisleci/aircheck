@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Start, stop and check Aircheck (the app and Jellyfin, both in Docker).
+#
+#   ./aircheckctl start     build the app image if the code changed, start both
+#   ./aircheckctl stop      stop both (they stay stopped, even after a reboot)
+#   ./aircheckctl restart   restart both
+#   ./aircheckctl status    containers, app health, jobs, disk
+#   ./aircheckctl logs      follow the app's log (Ctrl+C to stop following)
+#   ./aircheckctl update    pull the latest Jellyfin image and code, rebuild, restart
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+
+compose() { docker compose "$@"; }
+
+wait_healthy() {
+  for _ in $(seq 1 30); do
+    if curl -fs -m 3 localhost:8080/health >/dev/null 2>&1; then return 0; fi
+    sleep 2
+  done
+  echo "the app did not answer on :8080 within a minute; see ./aircheckctl logs" >&2
+  return 1
+}
+
+status() {
+  compose ps --format 'table {{.Name}}\t{{.Status}}'
+  echo
+  if body=$(curl -s -m 5 localhost:8080/health); then
+    python3 - "$body" <<'EOF'
+import json, sys
+d = json.loads(sys.argv[1]); c = d["checks"]
+print(f"app: {d['status']}   queued jobs: {c['db']['queued_jobs']}   failed jobs: {c['db']['failed_jobs']}")
+print(f"media marker: {'ok' if c['media']['ok'] else 'MISSING ' + ', '.join(c['media']['missing_markers'])}")
+for name, disk in c["disk"].items():
+    print(f"{name}: {disk['free_gb']} GB free" + ("  (LOW)" if disk["low"] else ""))
+EOF
+  else
+    echo "app: not answering on :8080"
+  fi
+}
+
+case "${1:-status}" in
+  start)   compose up -d --build && wait_healthy && status ;;
+  stop)    compose stop ;;
+  restart) compose restart && wait_healthy && status ;;
+  status)  status ;;
+  logs)    compose logs -f --tail 100 aircheck ;;
+  update)  git pull --ff-only && compose pull jellyfin && compose up -d --build && wait_healthy && status ;;
+  *)       sed -n '2,9p' "$0"; exit 1 ;;
+esac

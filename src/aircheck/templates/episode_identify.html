@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Identify {{ name }}{% endblock %}
+{% block body %}
+<style>
+.frames { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; }
+.frames a { display: block; background: var(--chip); border-radius: 4px; }
+.frames img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #000; border-radius: 4px 4px 0 0; }
+.frames span { display: block; font-size: 12px; text-align: center; padding: 2px 0; font-variant-numeric: tabular-nums; color: var(--muted); }
+.ep { display: flex; gap: 10px; padding: 8px 12px; border-top: 1px solid var(--line); align-items: flex-start; cursor: pointer; }
+.ep:first-child { border-top: 0; }
+.ep input { margin-top: 4px; }
+.ep img { width: 120px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 3px; background: var(--chip); flex: none; }
+.ep .have { color: var(--ok); }
+.sticky { position: sticky; bottom: 0; background: var(--bg); padding: 10px 0; border-top: 1px solid var(--line); }
+</style>
+<p class="small"><a href="/episodes">← Episodes</a> · <a href="/shows/{{ t.id }}">{{ name }}</a></p>
+<h1>{{ name }}</h1>
+<p class="sub">{% if rec %}Recorded from {{ rec.channel }}, {{ when(rec.start) }}, a {{ (rec.end - rec.start) | span }} slot. {% endif %}{{ c.duration_s | duration }} in the file.
+  {% if current %}It's filed now as the ticked episode; pick another to move it.{% endif %}</p>
+{% if not on_disk %}<div class="msg">The file isn't on disk: {{ c.path }}</div>{% endif %}
+
+<h2>Frames</h2>
+<p class="sub">One every {{ step | int }} s across the guide's slot; click one to look around it more closely.</p>
+<div class="frames">
+{% for s in times %}
+  <a href="?at={{ s }}"><img src="/copies/{{ c.id }}/frame?t={{ s }}" alt="" loading="lazy"><span>{{ s | clock }}</span></a>
+{% endfor %}
+</div>
+
+<form method="post" action="/episodes/{{ c.id }}">
+{% for season, eps in seasons %}
+  <h2>{{ 'Specials' if season == 0 else 'Season ' ~ season }}</h2>
+  <div class="card">
+  {% for e in eps %}
+    <label class="ep">
+      <input type="checkbox" name="episode" value="{{ e.id }}" {{ 'checked' if e.id in current }}>
+      {% if e.poster_url %}<img src="{{ e.poster_url }}" alt="" loading="lazy">{% endif %}
+      <div class="grow">
+        <div><b>E{{ '%02d' % e.episode }}</b> {{ e.title_sq or e.title_en or '' }}
+          {% if e.owned and e.id not in current %}<span class="small have">✓ owned</span>{% endif %}</div>
+        {% if e.overview %}<div class="small muted">{{ e.overview }}</div>{% endif %}
+      </div>
+    </label>
+  {% endfor %}
+  </div>
+{% else %}
+  <div class="empty">TMDB lists no episodes for this show.</div>
+{% endfor %}
+  <div class="sticky actions">
+    <button class="primary">File as the ticked episode(s)</button>
+    <span class="small muted">Tick several when the slot holds more than one, one after the other.</span>
+  </div>
+</form>
+
+{% if not current %}
+<h2>Not worth keeping?</h2>
+<div class="actions">
+  <form class="inline" method="post" action="/episodes/{{ c.id }}/discard"><input type="hidden" name="why" value="have">
+    <button>Already have it</button></form>
+  <span class="small muted">Trashes it and remembers its audio, so this episode isn't kept again.</span>
+</div>
+<div class="actions" style="margin-top:8px">
+  <form class="inline" method="post" action="/episodes/{{ c.id }}/discard"><input type="hidden" name="why" value="other">
+    <button>Not this show</button></form>
+  <span class="small muted">Trashes it and forgets it.</span>
+</div>
+{% endif %}
+{% endblock %}

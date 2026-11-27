@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Downloads{% endblock %}
+{% block body %}
+<h1>Downloads and jobs</h1>
+<p class="sub">Downloads run between 01:00 and 07:00. Filing, renaming and ingest run right away.</p>
+<div class="row" style="margin-bottom:12px">
+  <div class="grow">{% if paused %}<b class="h-bad">Downloads are paused.</b> Nothing downloads until you resume; a stopped download carries on where it left off.{% endif %}</div>
+  <div class="actions">
+    {% if paused %}<form class="inline" method="post" action="/downloads/resume"><button>Resume downloads</button></form>
+    {% else %}<form class="inline" method="post" action="/downloads/pause"><button>Pause downloads</button></form>{% endif %}
+    <form class="inline" method="post" action="/downloads/now"><button title="Run every queued download now, outside the night window">Download all now</button></form>
+  </div>
+</div>
+<div class="card list">
+{% for i in items %}{% set j = i.j %}
+  <div class="row">
+    <div class="grow">
+      <div class="title">{{ i.what }}</div>
+      <div class="muted small">
+        {{ j.type }} ·
+        {% if j.status == 'running' %}<b>running</b>{% if i.progress %} · {{ i.progress }} so far{% endif %}
+        {% elif j.status == 'failed' %}<span class="h-bad">failed after {{ j.attempts }} tries</span>
+        {% elif paused and j.type == 'fetch' %}paused
+        {% else %}queued{% if j.run_after > now_ts %} for {{ when(j.run_after) }}{% endif %}{% if j.attempts %} · retry {{ j.attempts }}{% endif %}{% endif %}
+        {% if j.url %} · <a href="{{ j.url }}" target="_blank" rel="noopener">post</a>{% endif %}
+      </div>
+      {% if j.last_error and j.status != 'running' %}<div class="small h-bad" style="margin-top:4px;overflow-wrap:anywhere">{{ j.last_error[-300:] }}</div>{% endif %}
+    </div>
+    {% if j.status != 'running' %}
+    <div class="actions">
+      {% if j.status == 'failed' %}<form class="inline" method="post" action="/jobs/{{ j.id }}/retry"><button>Retry</button></form>{% endif %}
+      {% if j.status == 'queued' and j.type == 'fetch' %}<form class="inline" method="post" action="/jobs/{{ j.id }}/now"><button>Download now</button></form>{% endif %}
+      <form class="inline" method="post" action="/jobs/{{ j.id }}/cancel"><button>Cancel</button></form>
+    </div>
+    {% endif %}
+  </div>
+{% else %}
+  <div class="empty">Nothing queued.</div>
+{% endfor %}
+</div>
+
+<h2>Recently finished</h2>
+<div class="card list">
+{% for i in recent %}
+  <div class="row"><div class="grow">
+    <div>{{ i.what }}</div>
+    <div class="muted small">{{ i.j.type }} · {{ i.j.status }} · {{ when(i.j.updated_at) }}</div>
+  </div></div>
+{% else %}
+  <div class="empty">Nothing yet.</div>
+{% endfor %}
+</div>
+{% endblock %}

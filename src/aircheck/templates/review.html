@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}Review{% endblock %}
+{% block body %}
+<h1>Review</h1>
+<p class="sub">Things the matcher wasn't sure about. Pick the right film and the app does the rest.</p>
+
+<h2>Unsorted files <span class="badge">{{ unsorted|length }}</span></h2>
+<div class="card list">
+{% for u in unsorted %}
+  <div class="row">
+    <div class="grow">
+      <div class="title"><a href="/copies/{{ u.c.id }}">{{ u.name }}</a></div>
+      <div class="muted small">
+        {{ u.hints.title_sq or '' }}{% if u.hints.title_en %} · {{ u.hints.title_en }}{% endif %}{% if u.hints.year %} · {{ u.hints.year }}{% endif %}
+        · {{ u.c.source_kind }} · <span class="h-{{ u.c.health }}">{{ u.c.health }}</span>
+        {% if u.c.audio_lang and u.c.audio_lang != 'sq' %} · audio {{ u.c.audio_lang }}{% endif %}
+      </div>
+      {% if u.pending %}<div class="small" style="margin-top:6px">Being filed now…</div>{% else %}
+      <div class="actions" style="margin-top:8px">
+        {% for cand in u.candidates %}
+        <form class="inline" method="post" action="/match/copy/{{ u.c.id }}">
+          <input type="hidden" name="tmdb_id" value="{{ cand.tmdb_id }}">
+          <button title="score {{ cand.score|round|int }}">{{ cand.title }}{% if cand.year %} ({{ cand.year }}){% endif %}</button>
+        </form>
+        {% endfor %}
+        <a class="btn" href="/match/copy/{{ u.c.id }}">Search…</a>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+{% else %}
+  <div class="empty">No unsorted files.</div>
+{% endfor %}
+</div>
+
+<h2>Site posts with no match <span class="badge">{{ posts|length }}</span></h2>
+<div class="card list">
+{% for p in posts %}
+  <div class="row">
+    <div class="grow">
+      <div class="title">{{ p.title_sq or p.title_en }}{% if p.year %} <span class="muted">({{ p.year }})</span>{% endif %}</div>
+      <div class="muted small">{% if p.title_sq and p.title_en %}{{ p.title_en }} · {% endif %}{{ p.site }}{% if p.dub_label %} · {{ p.dub_label }}{% endif %}
+        · <a href="{{ p.url }}" target="_blank" rel="noopener">post</a></div>
+    </div>
+    <div class="actions">
+      <a class="btn" href="/match/site/{{ p.id }}">Find film</a>
+      <form class="inline" method="post" action="/site/{{ p.id }}/skip"><button>Skip</button></form>
+    </div>
+  </div>
+{% else %}
+  <div class="empty">Every post is matched.</div>
+{% endfor %}
+</div>
+
+<h2>Archive films with no match <span class="badge">{{ refs|length }}</span></h2>
+<div class="card list">
+{% for x in refs %}{% set r = x.r %}
+  <div class="row">
+    <div class="grow">
+      <div class="title"><a href="/archive/{{ r.id }}">{{ r.title_sq or r.title_en }}</a> <span class="muted">({{ r.year }})</span></div>
+      <div class="muted small">{% if r.title_en and r.title_en != r.title_sq %}{{ r.title_en }} · {% endif %}{{ r.source }}{% if not r.animated %} · live action{% endif %}
+        {% if r.url %} · <a href="{{ r.url }}" target="_blank" rel="noopener">page</a>{% endif %}</div>
+      <div class="actions" style="margin-top:8px">
+        {% for cand in x.candidates %}
+        <form class="inline" method="post" action="/match/ref/{{ r.id }}">
+          <input type="hidden" name="tmdb_id" value="{{ cand.tmdb_id }}">
+          <button>{{ cand.title }}{% if cand.year %} ({{ cand.year }}){% endif %}</button>
+        </form>
+        {% endfor %}
+        <a class="btn" href="/match/ref/{{ r.id }}">Find film</a>
+        <form class="inline" method="post" action="/ref/{{ r.id }}/skip"><button>Skip</button></form>
+      </div>
+    </div>
+  </div>
+{% else %}
+  <div class="empty">Every archive film is matched.</div>
+{% endfor %}
+</div>
+{% endblock %}

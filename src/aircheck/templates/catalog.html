@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Catalog{% endblock %}
+{% block body %}
+<h1>Catalog</h1>
+<p class="sub">{{ counts.films }} films in the library.</p>
+<form class="search" method="get" action="/">
+  <input type="search" name="q" value="{{ q }}" placeholder="Search by Albanian or English title">
+  <button>Search</button>
+</form>
+<div class="card list">
+{% for f in films %}
+  <div class="row">
+    {% if f.t.poster_url %}<img class="poster" src="{{ f.t.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
+    <div class="grow">
+      <div class="title">{{ f.name }}{% if f.t.year %} <span class="muted">({{ f.t.year }})</span>{% endif %}</div>
+      {% if f.t.title_en and f.t.title_en != f.name %}<div class="muted small">{{ f.t.title_en }}</div>{% endif %}
+      <div class="chips">
+      {% for c in f.copies %}
+        <a class="chip" href="/copies/{{ c.id }}">{{ c.dub_label }} · {% if c.height %}{{ c.height }}p{% endif %}
+          · <span class="h-{{ c.health }}">{{ c.health }}</span>{% if c.audio_lang and c.audio_lang != 'sq' %} · {{ c.audio_lang }}{% endif %}</a>
+      {% endfor %}
+      {% if f.t.other_dub %}<span class="chip">wants another dub</span>{% endif %}
+      {% if f.t.tmdb_id %}<a class="chip" href="https://www.themoviedb.org/movie/{{ f.t.tmdb_id }}" target="_blank" rel="noopener">TMDB</a>{% endif %}
+      </div>
+    </div>
+  </div>
+{% else %}
+  <div class="empty">{% if q %}Nothing matches "{{ q }}".{% else %}No films yet.{% endif %}</div>
+{% endfor %}
+</div>
+{% endblock %}

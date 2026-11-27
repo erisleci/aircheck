@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}{{ t.title_sq or t.title_en }}{% endblock %}
+{% block body %}
+<style>
+table.eps { width: 100%; border-collapse: collapse; font-size: 14px; }
+table.eps td { padding: 6px 10px; border-top: 1px solid var(--line); vertical-align: top; }
+table.eps td.n { width: 4.5em; font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
+table.eps tr.have td.n { color: var(--ok); font-weight: 600; }
+</style>
+<p class="small"><a href="/shows">← Shows</a></p>
+<div class="row" style="display:flex;gap:16px;align-items:flex-start">
+  {% if t.poster_url %}<img class="poster big" src="{{ t.poster_url }}" alt="">{% endif %}
+  <div class="grow">
+    <h1>{{ t.title_sq or t.title_en }}{% if t.year %} <span class="muted">({{ t.year }})</span>{% endif %}</h1>
+    <p class="sub">{% if t.title_en and t.title_en != t.title_sq %}{{ t.title_en }} · {% endif %}{{ have }} of {{ total }} episodes owned
+      {% if t.tmdb_id %} · <a href="https://www.themoviedb.org/tv/{{ t.tmdb_id }}" target="_blank" rel="noopener">TMDB ↗</a>{% endif %}</p>
+    <div class="actions">
+      {% if follow %}
+        <form class="inline" method="post" action="/shows/{{ t.id }}/per-day">
+          <label title="Blank: every airing the line is free for; repeats are dropped by their audio. 0: numbered airings only.">Unnumbered airings a day
+            <input name="per_day" type="number" min="0" max="12" value="{{ cap if cap is not none else '' }}" placeholder="all" style="width:4em"></label>
+          <button>Save</button> <span class="small muted">{{ cap_text }}</span></form>
+        <form class="inline" method="post" action="/shows/{{ t.id }}/unfollow">
+          <input type="hidden" name="back_to" value="/shows/{{ t.id }}"><button>Unfollow</button></form>
+      {% elif t.tmdb_id %}
+        <form class="inline" method="post" action="/shows/follow">
+          <input type="hidden" name="tmdb" value="{{ t.tmdb_id }}">
+          <input type="hidden" name="back_to" value="/shows/{{ t.id }}"><button class="primary">+ Follow</button></form>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+{% if waiting %}
+<h2>Waiting to be identified</h2>
+<div class="card list">
+{% for c in waiting %}
+  <div class="row"><div class="grow">{{ c.path.split('/')[-1] }} <span class="small muted">{{ c.duration_s | duration }}</span></div>
+    <div class="actions"><a class="btn" href="/episodes/{{ c.id }}">Identify</a></div></div>
+{% endfor %}
+</div>
+{% endif %}
+
+{% for season, eps in seasons %}
+<h2>{{ 'Specials' if season == 0 else 'Season ' ~ season }}</h2>
+<div class="card"><table class="eps">
+{% for it in eps %}{% set e = it.e %}
+  <tr class="{{ 'have' if it.copies }}">
+    <td class="n">{{ '✓ ' if it.copies }}E{{ '%02d' % e.episode }}</td>
+    <td>{{ e.title_sq or e.title_en or '' }}{% if e.title_sq and e.title_en %} <span class="muted">· {{ e.title_en }}</span>{% endif %}
+      {% if e.air_date %}<span class="small muted">{{ e.air_date }}</span>{% endif %}
+      {% for c in it.copies %}<div class="small"><a href="/episodes/{{ c.id }}" title="Change which episode this file is">{{ c.path.split('/')[-1] }}</a>
+        <span class="{{ 'h-ok' if c.health == 'ok' else 'h-suspect' if c.health == 'suspect' else 'h-bad' }}">{{ c.health }}</span></div>{% endfor %}</td>
+  </tr>
+{% endfor %}
+</table></div>
+{% else %}
+<div class="empty">TMDB lists no episodes for this show.</div>
+{% endfor %}
+{% endblock %}

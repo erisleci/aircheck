@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Trim{% endblock %}
+{% block body %}
+<h1>Trim</h1>
+<p class="sub">TV recordings still have the padding on both ends: the end of the programme before, ads, the start of the next one.
+  Pick where the film or episode starts and ends, and a trim job cuts it without re-encoding. The untrimmed file goes to trash.
+  They're watchable as they are while they wait.</p>
+<div class="card list">
+{% for it in items %}{% set c = it.c %}
+  <div class="row">
+    {% if c.poster_url %}<img class="poster" src="{{ c.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
+    <div class="grow">
+      <div class="title"><a href="/copies/{{ c.id }}">{{ it.name }}</a>{% if c.t_year %} <span class="muted">({{ c.t_year }})</span>{% endif %}</div>
+      <div class="small muted">{{ c.duration_s | duration }} recorded{% if it.rec %} · slot {{ (it.rec.end - it.rec.start) | span }} on {{ it.rec.channel }}, {{ when(it.rec.start) }}{% endif %}{% if c.title_id is none %} · unsorted{% endif %}</div>
+      {% if it.auto and it.auto.status == 'unsure' and not it.job %}<div class="small muted">Auto-trim left it: {{ it.auto.detail }}{% if it.auto.start_s is not none and it.auto.end_s is not none %} (its guess, {{ it.auto.start_s | clock }} to {{ it.auto.end_s | clock }}, is filled in){% endif %}.</div>{% endif %}
+      {% if it.auto and it.auto.status == 'undone' %}<div class="small muted">An automatic trim was undone; trim it by hand.</div>{% endif %}
+      {% if it.job %}<div class="chips">
+        {% if it.job.status == 'failed' %}<span class="chip h-bad" title="{{ it.job.last_error }}">trim failed: {{ (it.job.last_error or '')[:120] }}</span>
+        {% else %}<span class="chip st-queued">{{ 'auto-' if it.job_payload.auto }}trim {{ 'running' if it.job.status == 'running' else 'queued' }}: {{ it.job_payload.start_s | clock }} to {{ it.job_payload.end_s | clock }}</span>{% endif %}
+      </div>{% endif %}
+    </div>
+    <div class="actions">
+      <a class="btn" href="/trim/{{ c.id }}">{{ 'Change' if it.job else 'Trim' }}</a>
+    </div>
+  </div>
+{% else %}
+  <div class="empty">Nothing to trim.</div>
+{% endfor %}
+</div>
+
+{% if recent %}
+<h2>Trimmed automatically</h2>
+<p class="sub">Cut where the channel's idents (or the show's titles and credits) play, learned from the trims made by hand.
+  The first and last second of each are below; if one is wrong, undo it and trim it by hand.</p>
+<style>
+.ends { display: flex; gap: 6px; }
+.ends img { width: 160px; aspect-ratio: 16 / 9; object-fit: contain; background: #000; border-radius: 3px; }
+</style>
+<div class="card list">
+{% for it in recent %}{% set a = it.a %}
+  <div class="row">
+    <div class="grow">
+      <div class="title"><a href="/copies/{{ a.copy_id }}">{{ it.name }}</a>{% if a.t_year %} <span class="muted">({{ a.t_year }})</span>{% endif %}</div>
+      <div class="small muted">kept {{ a.start_s | clock }} to {{ a.end_s | clock }} of the recording ({{ a.duration_s | duration }}) · {{ when(a.created_at) }}{% if a.health == 'suspect' %} · <span class="chip h-bad">suspect</span>{% endif %}</div>
+      <div class="small muted">{{ a.detail }}</div>
+      <div class="ends">
+        <img src="/copies/{{ a.copy_id }}/frame?t=1" alt="first second" loading="lazy">
+        <img src="/copies/{{ a.copy_id }}/frame?t={{ [a.duration_s - 1, 0] | max }}" alt="last second" loading="lazy">
+      </div>
+    </div>
+    <div class="actions">
+      <form method="post" action="/trim/{{ a.copy_id }}/undo"><button>Undo</button></form>
+    </div>
+  </div>
+{% endfor %}
+</div>
+{% endif %}
+{% endblock %}

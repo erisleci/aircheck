@@ -1,0 +1,84 @@
+{% set w = tr.window %}{% set e = tr.estimate %}
+<div class="card" style="padding:14px 16px;margin-bottom:16px">
+  {% if w.open_now %}
+    <span class="pill on">Download window open</span>
+    <span class="muted small">until {{ clock(w.closes_at) }}{% if w.extended %} (extended tonight){% endif %}</span>
+  {% else %}
+    <span class="pill">Download window closed</span>
+    <span class="muted small">opens {{ clock(w.opens_at) }}, closes {{ clock(w.closes_at) }}{% if w.extended %} (extended for that night){% endif %}</span>
+  {% endif %}
+</div>
+
+<h2 style="margin-top:0">Now</h2>
+<div class="card list">
+{% for n in tr.now %}
+  <div class="row">
+    {% if n.poster %}<img class="poster" src="{{ n.poster }}" alt="">{% else %}<div class="poster"></div>{% endif %}
+    <div class="grow">
+      <div class="title">{{ n.name }}</div>
+      <div class="muted small">{% if n.dub %}{{ n.dub }} · {% endif %}{{ 'Downloading' if n.kind == 'download' else 'Filing into the library (health check and remux)' }}{% if n.attempt and n.attempt > 1 %} · try {{ n.attempt }}{% endif %}</div>
+      {% if n.kind == 'download' and n.pct is not none %}
+        <div class="bar"><span style="width:{{ '%.1f' % n.pct }}%"></span></div>
+        <div class="small num">{{ '%.0f' % n.pct }}% · {{ n.done|size }} of {{ n.total|size }} · {{ n.rate|rate }}{% if n.eta_s is not none %} · {{ n.eta_s|span }} left{% endif %}</div>
+      {% else %}
+        <div class="bar busy"><span></span></div>
+        <div class="small muted">{% if n.kind == 'download' %}Starting…{% else %}for {{ (now_ts - n.started)|span if n.started else '' }}{% endif %}</div>
+      {% endif %}
+    </div>
+  </div>
+{% else %}
+  {% set nxt = tr.next_up[0] if tr.next_up else none %}
+  <div class="empty">{% if nxt and nxt.run_after > now_ts + 30 %}Nothing right now. The next download starts at {{ when(nxt.run_after) }}{% if e.remaining > 1 %}, {{ e.remaining }} films in all{% endif %}.{% elif w.open_now and e.remaining %}Between films…{% elif e.remaining %}Nothing right now. {{ e.remaining }} films wait for {{ clock(w.opens_at) }}.{% else %}Nothing to download.{% endif %}</div>
+{% endfor %}
+</div>
+
+<h2>{{ 'Tonight' if w.open_now else 'Last night' }} <span class="muted small" style="font-weight:400">{{ clock(w.since) }}–{{ clock(w.closes_at) }}, {{ w.since.strftime('%d %b') }}</span></h2>
+<div class="stats">
+  <div class="card stat"><div class="n">{{ tr.tonight.downloaded }}</div><div class="l">downloaded</div></div>
+  <div class="card stat"><div class="n">{{ tr.tonight.bytes|size or '0 GB' }}</div><div class="l">fetched{% if tr.tonight.rate %}, {{ tr.tonight.rate|rate }} on average{% endif %}</div></div>
+  <div class="card stat"><div class="n {{ 'h-suspect' if tr.tonight.missing }}">{{ tr.tonight.missing }}</div><div class="l"><a href="/missing">no direct video</a></div></div>
+  <div class="card stat"><div class="n {{ 'h-bad' if tr.tonight.failed }}">{{ tr.tonight.failed }}</div><div class="l"><a href="/downloads">failed</a></div></div>
+</div>
+
+<h2>The rest of the queue</h2>
+<div class="card" style="padding:14px 16px">
+{% if e.remaining %}
+  <div><b class="num">{{ e.remaining }}</b> films left, about <b>{{ e.total_s|span }}</b> of downloading and filing.
+  {% if e.finish_at %}At this pace they're done by <b>{{ clock(e.finish_at) }}</b>{{ ' tonight' if w.open_now else '' }}.
+  {% else %}That's about <b>{{ e.nights }} nights</b> of the {{ clock(w.opens_at) }}–{{ clock(w.closes_at) }} window.{% endif %}</div>
+  <div class="muted small" style="margin-top:6px">
+    {{ 'From the downloads so far' if e.from_history else 'A first guess until downloads finish' }}:
+    {{ e.film_bytes|size }} a film at {{ e.rate|rate }}, plus {{ e.ingest_s|span }} to file each.
+  </div>
+  <div style="margin-top:10px" class="{{ '' if e.disk_ok else 'h-bad' }}">
+    Disk: {{ e.free_bytes|size }} free, the queue needs about {{ e.needed_bytes|size }}.
+    {% if e.disk_ok %}Fits, with {{ e.keep_free_bytes|size }} kept spare.{% else %}<b>It won't all fit</b>: downloads stop when {{ e.keep_free_bytes|size }} is left.{% endif %}
+  </div>
+  {% if tr.next_up %}
+  <div class="muted small" style="margin-top:10px">Next: {% for x in tr.next_up %}{{ x.name }}{{ ', ' if not loop.last }}{% endfor %}{% if e.remaining > tr.next_up|length %} and {{ e.remaining - tr.next_up|length - (1 if tr.now|selectattr('kind', 'equalto', 'download')|list else 0) }} more{% endif %}. <a href="/downloads">Manage the queue</a></div>
+  {% endif %}
+{% else %}
+  <div class="muted">Nothing queued. New posts are picked up by discover.</div>
+{% endif %}
+</div>
+
+<h2>History</h2>
+<div class="card">
+{% if tr.history %}
+<table class="hist">
+  <tr><th>Film</th><th class="wide">Result</th><th class="r">Size</th><th class="r wide">Speed</th><th class="r">When</th></tr>
+  {% for h in tr.history %}
+  <tr>
+    <td>{% if h.copy_id %}<a href="/copies/{{ h.copy_id }}">{{ h.name }}</a>{% else %}{{ h.name }}{% endif %}{% if h.dub %}<div class="muted small">{{ h.dub }}</div>{% endif %}
+      {% if h.error %}<div class="small h-bad">{{ h.error }}</div>{% endif %}</td>
+    <td class="wide">{% if h.result == 'downloaded' %}<span class="h-ok">{{ 'filed' if h.copy_id else 'downloaded' }}</span>{% elif h.result == 'failed' %}<span class="h-bad">failed</span>{% elif h.result == 'missing' %}<span class="h-suspect">no direct video</span>{% else %}<span class="muted">{{ h.result }}</span>{% endif %}</td>
+    <td class="r num">{{ h.bytes|size }}</td>
+    <td class="r num wide">{{ h.rate|rate }}{% if h.seconds %}<div class="muted small">{{ h.seconds|span }}</div>{% endif %}</td>
+    <td class="r num">{{ when(h.at) }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+  <div class="empty">No downloads yet.</div>
+{% endif %}
+</div>

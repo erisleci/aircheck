@@ -1,0 +1,193 @@
+{% extends "base.html" %}
+{% block title %}Guide{% endblock %}
+{% block body %}
+<style>
+.g-head { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+.g-head .grow { flex: 1; min-width: 220px; }
+.prog { display: flex; gap: 12px; padding: 12px 14px; border-top: 1px solid var(--line); align-items: flex-start; }
+.prog:first-child { border-top: 0; }
+.prog.past { opacity: .55; }
+.prog .time { width: 92px; flex: none; font-variant-numeric: tabular-nums; }
+.prog .time b { display: block; font-size: 16px; }
+.thumb { width: 112px; height: 63px; border-radius: 4px; object-fit: cover; background: var(--chip); flex: none; }
+.chan { font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 4px; background: var(--chip); }
+.onair { color: var(--bad); font-weight: 600; font-size: 12px; }
+.s-wanted { background: var(--accent); color: var(--accent-ink); }
+.s-owned { background: var(--ok); color: var(--panel); }
+.s-recording { background: var(--bad); color: #fff; }
+.s-scheduled { border: 1px solid var(--accent); color: var(--accent); background: transparent; }
+.en { font-weight: 600; }
+.names > * + * { margin-left: 10px; }
+.desc { margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.recs .row .when { width: 150px; flex: none; }
+.test { display: flex; gap: 10px; margin-top: 8px; padding: 8px; border-radius: 6px; background: var(--chip); align-items: flex-start; }
+.test img { width: 160px; border-radius: 4px; display: block; }
+@media (max-width: 640px) {
+  .thumb { display: none; }
+  .prog { flex-wrap: wrap; }
+  .prog .time { width: auto; }
+  .prog .time b { display: inline; margin-right: 6px; }
+  .prog .grow { flex-basis: 100%; }
+  .recs .row { flex-wrap: wrap; }
+  .recs .row .when { width: auto; }
+}
+</style>
+
+<div class="g-head">
+  <div class="grow">
+    <h1>TV guide</h1>
+    <p class="sub">Films on the configured channels over the next {{ days|length }} days, from the XMLTV guide.
+      Recordings start {{ pad[0] }} min early and run {{ pad[1] }} min late.
+      {% if record_test_before %}Each one gets a 20 s test clip {{ record_test_before // 60 }} min before it starts.{% endif %}
+      {% if record_wanted %}Wanted films (animated, before the cutoff, not owned) are scheduled by themselves.{% endif %}
+      {% if latest %}Read {{ when(latest) }}.{% else %}<b>The guide hasn't been read yet.</b>{% endif %}</p>
+  </div>
+  <form class="inline" method="post" action="/guide/refresh">
+    <input type="hidden" name="back_to" value="{{ here }}">
+    <button {{ 'disabled' if refreshing }}>{{ 'Reading the guide…' if refreshing else 'Read the guide again' }}</button>
+  </form>
+</div>
+
+{% if not connections %}
+<div class="msg">No stream source is set up, so nothing can be recorded. Add an M3U playlist on the <a href="/sources">Sources</a> page.</div>
+{% endif %}
+
+<h2>Recordings</h2>
+<div class="card list recs">
+{% for i in recs %}{% set r = i.r %}
+  <div class="row">
+    <div class="when small num">
+      {{ when(r.start) }}–{{ when(r.end)[-5:] }}<br><span class="chan">{{ i.ch.name if i.ch else r.channel }}</span>
+    </div>
+    <div class="grow">
+      <div class="title">{{ r.title }}{% if i.en and i.en|lower != r.title|lower %} <span class="en">· {{ i.en }}</span>{% endif %}{% if i.tmdb_url %} <a class="small" href="{{ i.tmdb_url }}" target="_blank" rel="noopener">TMDB ↗</a>{% endif %}{% if r.year %} <span class="muted">({{ r.year }})</span>{% endif %}</div>
+      <div class="small muted">
+        {% if r.status == 'recording' %}<span class="pill s-recording">● recording</span>{% if i.size %} {{ i.size|size }} so far · until {{ when(r.rec_end)[-5:] }}{% endif %}
+        {% elif r.status == 'scheduled' %}<span class="pill s-scheduled">scheduled</span> {{ 'by you' if r.decided_by == 'user' else 'wanted film' }}
+        {% elif r.status == 'done' %}<span class="pill s-owned">recorded</span> sent to ingest
+        {% else %}<span class="pill" style="background:var(--bad);color:#fff">failed</span>{% endif %}
+        {% if r.note %} · {{ r.note }}{% endif %}
+      </div>
+      {% set t = i.test %}
+      {% if t and r.status in ('scheduled', 'recording') %}
+      <div class="test small">
+        {% if t.thumb_path %}<a href="/tests/{{ t.id }}/clip.ts" title="Download the 20 s clip (opens in VLC)"><img src="/tests/{{ t.id }}/thumb.jpg" alt="test frame"></a>{% endif %}
+        <div>
+          {% if t.status == 'ok' %}<b class="h-ok">✓ Test OK</b>
+          {% elif t.status == 'failed' %}<b class="h-bad">✗ Test failed</b>
+          {% elif t.status == 'running' %}<b>Testing…</b>
+          {% else %}<b class="muted">Test {{ 'at ' ~ when(t.run_after) if t.run_after > now_ts else 'queued' }}</b>{% endif %}
+          {% if t.finished_at %}<span class="muted">{{ when(t.finished_at) }}</span>{% endif %}
+          {% if t.stream %}<div>{{ t.stream }}</div>{% endif %}
+          {% if t.note %}<div class="{{ 'h-bad' if t.status == 'failed' else 'muted' }}">{{ t.note }}</div>{% endif %}
+          {% if t.clip_path %}<div><a href="/tests/{{ t.id }}/clip.ts">20 s clip</a></div>{% endif %}
+        </div>
+      </div>
+      {% elif r.status == 'scheduled' and record_test_before %}
+      <div class="small muted" style="margin-top:4px">Test clip at {{ when(r.rec_start - record_test_before) if r.rec_start - record_test_before > now_ts else 'any moment' }}</div>
+      {% endif %}
+    </div>
+    {% if r.status in ('scheduled', 'recording') %}
+    <div class="actions">
+      {% if r.status == 'scheduled' %}
+      <form class="inline" method="post" action="/recordings/{{ r.id }}/test">
+        <input type="hidden" name="back_to" value="{{ here }}">
+        <button title="Record 20 seconds of the channel now to check the stream">Test now</button>
+      </form>
+      {% endif %}
+      <form class="inline" method="post" action="/recordings/{{ r.id }}/cancel">
+        <input type="hidden" name="back_to" value="{{ here }}">
+        <button>{{ 'Stop' if r.status == 'recording' else 'Cancel' }}</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+{% else %}
+  <div class="empty">Nothing scheduled. Pick a film below and press Record.</div>
+{% endfor %}
+</div>
+
+<h2>Schedule</h2>
+<div class="filters">
+  {% for i, label in days %}<a class="{{ 'on' if i == day }}" href="?day={{ i }}{% if ch %}&ch={{ ch }}{% endif %}{% if all %}&all=1{% endif %}">{{ label }}</a>{% endfor %}
+</div>
+<div class="filters">
+  <a class="{{ 'on' if not ch }}" href="?day={{ day }}{% if all %}&all=1{% endif %}">All channels</a>
+  {% for c in channels %}<a class="{{ 'on' if ch == c.key }}" href="?day={{ day }}&ch={{ c.key }}{% if all %}&all=1{% endif %}"
+    title="{{ streams.get(c.key, 0) }} stream(s) configured">{{ c.name }}{% if not streams.get(c.key) %} ⚠{% endif %}</a>{% endfor %}
+  <a style="margin-left:auto" class="{{ 'on' if all }}" href="?day={{ day }}{% if ch %}&ch={{ ch }}{% endif %}{% if not all %}&all=1{% endif %}">{{ 'Films only' if all else 'Show cartoons and series too' }}</a>
+</div>
+
+<div class="card">
+{% for i in rows %}{% set p = i.p %}
+  <div class="prog {{ 'past' if i.past }}">
+    <div class="time">
+      <b>{{ when(p.start)[-5:] }}</b>
+      <span class="small muted">{{ i.minutes }} min</span>
+      {% if i.on_air %}<div class="onair">● on air</div>{% endif %}
+    </div>
+    {% if i.thumb %}<img class="thumb" src="{{ i.thumb }}" alt="" loading="lazy">{% else %}<div class="thumb"></div>{% endif %}
+    <div class="grow">
+      <div><span class="chan">{{ i.ch.name if i.ch else p.channel }}</span>
+        <span class="title">{{ p.title }}</span>
+        {% set tm = i.tmdb %}{% set en = tm.name if tm else None %}
+        {% if en and en|lower != p.title|lower %}<span class="en" title="English title (TMDB)">· {{ en }}</span>{% endif %}
+        {% if p.year %}<span class="muted">({{ p.year }})</span>{% endif %}</div>
+      {% if tm or (p.original_title and p.original_title != p.title) %}<div class="small muted names">
+        {% if p.original_title and p.original_title != p.title and p.original_title|lower != (en or '')|lower %}<span title="Original title (from the guide)">Original: {{ p.original_title }}</span>{% endif %}
+        {% if tm %}<a href="{{ tm.url }}" target="_blank" rel="noopener" title="{{ 'Matched in the catalog' if tm.sure else 'TMDB search result, not checked' }}">{{ 'TMDB' if tm.sure else 'TMDB (search)' }}{% if tm.year %} {{ tm.year }}{% endif %} ↗</a>{% endif %}
+      </div>{% endif %}
+      <div class="chips">
+        {% if p.kind == 'movie' %}
+          {% if p.rec_status == 'recording' %}<span class="chip s-recording">● recording</span>
+          {% elif p.rec_status == 'scheduled' %}<span class="chip s-scheduled">scheduled</span>
+          {% elif p.rec_status == 'done' %}<span class="chip s-owned">recorded</span>
+          {% elif p.rec_status == 'failed' %}<span class="chip h-bad">recording failed</span>{% endif %}
+          {% if i.st.state == 'wanted' %}<span class="chip s-wanted">wanted</span>
+          {% elif i.st.state == 'owned' %}<span class="chip s-owned">{{ i.st.reason }}</span>
+          {% elif i.st.state == 'unmatched' %}<span class="chip">no TMDB match</span>
+          {% else %}<span class="chip">{{ i.st.reason }}</span>{% endif %}
+        {% else %}
+          <span class="chip">{{ 'episode' if p.kind == 'episode' else 'short' }}</span>
+          {% if p.kind == 'episode' %}
+            {% if i.show_id %}
+              {% if p.rec_status == 'recording' %}<span class="chip s-recording">● recording</span>
+              {% elif p.rec_status == 'scheduled' %}<span class="chip s-scheduled">scheduled</span>
+              {% elif p.rec_status == 'done' %}<span class="chip s-owned">recorded</span>{% endif %}
+              <a class="chip s-owned" href="/shows/{{ i.show_id }}">following</a>
+            {% elif p.show_key %}
+              <form class="inline" method="post" action="/shows/follow">
+                <input type="hidden" name="back_to" value="{{ here }}">
+                <input type="hidden" name="key" value="{{ p.show_key }}">
+                <button class="chip" title="Record this show's episodes">+ Follow</button></form>
+            {% endif %}
+          {% endif %}
+        {% endif %}
+        {% for g in i.genres %}<span class="chip">{{ g }}</span>{% endfor %}
+        {% if p.kind in ('movie', 'episode') or i.minutes >= 20 %}
+        <form class="inline" method="post" action="/guide/{{ p.id }}/kind">
+          <input type="hidden" name="back_to" value="{{ here }}">
+          <input type="hidden" name="kind" value="{{ 'series' if p.kind == 'movie' else 'movie' }}">
+          <button class="chip" title="Wrong? Change it for every airing of this title">{{ 'Not a film' if p.kind == 'movie' else 'It’s a film' }}</button></form>
+        {% endif %}
+      </div>
+      {% if p.description %}<div class="small muted desc">{{ p.description }}</div>{% endif %}
+      {% if p.rec_note and p.rec_status in ('scheduled', 'recording', 'failed') %}<div class="small h-suspect">{{ p.rec_note }}</div>{% endif %}
+    </div>
+    <div class="actions">
+      {% if p.rec_status in ('scheduled', 'recording') %}
+        <form class="inline" method="post" action="/recordings/{{ p.rec_id }}/cancel">
+          <input type="hidden" name="back_to" value="{{ here }}">
+          <button>{{ 'Stop' if p.rec_status == 'recording' else 'Cancel' }}</button></form>
+      {% elif not i.past and p.rec_status != 'done' and connections %}
+        <form class="inline" method="post" action="/guide/{{ p.id }}/record">
+          <input type="hidden" name="back_to" value="{{ here }}">
+          <button class="{{ 'primary' if i.st.state == 'wanted' }}">● Record</button></form>
+      {% endif %}
+    </div>
+  </div>
+{% else %}
+  <div class="empty">{% if latest %}Nothing on this day{% if not all %}: no films. Try "Show cartoons and series too"{% endif %}.{% else %}The guide is being read for the first time; reload in a minute.{% endif %}</div>
+{% endfor %}
+</div>
+{% endblock %}
