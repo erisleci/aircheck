@@ -917,6 +917,44 @@ class Ingester:
         shutil.move(str(path), dest)
         return dest
 
+    def delete_copy(self, copy_id: int) -> list[Path]:
+        """Delete a copy by hand: its file and .nfo go to trash/ and its catalog row
+        is removed (checks, trims and episode links go with it). A film folder left
+        with nothing but artwork goes to trash too. Returns where things went."""
+        c = self.conn.execute("SELECT * FROM copies WHERE id = ?", (copy_id,)).fetchone()
+        if c is None:
+            raise IngestError(f"no copy {copy_id}")
+        if self.conn.execute(
+            """SELECT 1 FROM jobs WHERE status = 'running'
+               AND json_extract(payload, '$.copy_id') = ?""",
+            (copy_id,),
+        ).fetchone():
+            raise IngestError("a job is working on this copy right now; try again when it ends")
+        storage.require_media(self.s)
+        path = Path(c["path"])
+        moved = [self._to_trash(p) for p in (path, path.with_suffix(".nfo")) if p.exists()]
+        folder = path.parent
+        movies = (self.s.media_root / "movies").resolve()
+        if (
+            folder.is_dir()
+            and folder.resolve().parent == movies
+            and not any(p.suffix.lower() in media.VIDEO_EXTENSIONS for p in folder.iterdir())
+        ):
+            for p in sorted(folder.iterdir()):
+                if p.is_file():
+                    moved.append(self._to_trash(p, sub=folder.name))
+            if not any(folder.iterdir()):
+                folder.rmdir()
+        with self.conn:
+            self.conn.execute(
+                """UPDATE jobs SET status = 'cancelled', updated_at = unixepoch()
+                   WHERE status = 'queued' AND json_extract(payload, '$.copy_id') = ?""",
+                (copy_id,),
+            )
+            self.conn.execute("DELETE FROM copies WHERE id = ?", (copy_id,))
+        log.info("deleted copy %s (%s) by hand", copy_id, path.name)
+        return moved
+
     def _trash_copy(self, old: sqlite3.Row) -> None:
         old_path = Path(old["path"])
         self._to_trash(old_path)
