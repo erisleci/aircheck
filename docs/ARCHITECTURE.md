@@ -122,6 +122,7 @@ Plain Chromaprint collapses packet drops and decoder holes, drifting minutes off
 - **Buffer replay detection:** Self-matches the timeline fingerprint (3 s – 10 min lag, skipping low-entropy silence/tones), then verifies with 32×18 moving frames that video also repeated (preventing false positives on looped music under rolling credits).
 - **Audio hole scan:** Flags single dropouts ≥2 s or cumulative micro-dropouts ≥10 s.
 - **Rerun healing:** Dropped episode reruns stay in `trash/repeats/` for 3 days and are linked in `copy_backups`. If the archived copy has a replay or ≥3 s gap, and the rerun is clean and covers the whole episode, the matching stretch is losslessly cut from the rerun to replace the damaged file.
+- **Deleting by hand:** a copy's page has "Delete this copy" (with a confirm). The file and .nfo move to `trash/` (and a film folder left with only artwork too), the catalog row is removed with its checks, trims and episode links, queued jobs for it are cancelled, and Jellyfin refreshes. Refused while a job is running on the copy.
 
 ### 6. Unnumbered Episodes & Spoken-Language Verification (`series.py`, `langcheck.py`)
 - **Episode repeat detection:** Unnumbered airings are fingerprinted and compared against earlier captures of the same show, requiring matching stretches ≥20 s (ignoring shared theme songs) covering ≥70% of the slot.

@@ -1,4 +1,5 @@
 import json
+from urllib.parse import unquote_plus
 
 import pytest
 from fastapi.testclient import TestClient
@@ -285,3 +286,62 @@ def test_jobs_page_runs_a_job_now(web):
     assert conn.execute("SELECT count(*) FROM jobs WHERE type = 'epg'").fetchone()[0] == 1
     assert "Running…" in client.get("/jobs").text
     assert client.post("/jobs/run", data={"type": "fetch"}).status_code == 404
+
+
+def test_delete_copy_moves_file_to_trash(web, settings):
+    client, conn = web
+    tid = Matcher(conn, FakeTmdb()).from_tmdb(808)
+    folder = settings.media_root / "movies" / "Shrek (2001) [tmdbid-808]"
+    folder.mkdir(parents=True)
+    film = folder / "Shrek (2001) [tmdbid-808] - unknown.mkv"
+    for p in (film, film.with_suffix(".nfo"), folder / "poster.jpg"):
+        p.write_bytes(b"x")
+    with conn:
+        cid = conn.execute(
+            """INSERT INTO copies (title_id, dub_label, path, source_kind, health)
+               VALUES (?, 'unknown', ?, 'iptv', 'ok')""",
+            (tid, str(film)),
+        ).lastrowid
+    jid = jobs.enqueue(conn, "trim", {"copy_id": cid})
+
+    assert "Delete this copy" in client.get(f"/copies/{cid}").text
+    r = client.post(f"/copies/{cid}/delete", follow_redirects=False)
+    assert r.status_code == 303 and "Deleted" in unquote_plus(r.headers["location"])
+
+    assert conn.execute("SELECT count(*) FROM copies").fetchone()[0] == 0
+    assert conn.execute("SELECT status FROM jobs WHERE id = ?", (jid,)).fetchone()[0] == "cancelled"
+    assert not folder.exists()  # only artwork was left, so the folder went too
+    trash = settings.media_root / "trash"
+    names = {p.name for p in trash.rglob("*") if p.is_file()}
+    assert any(n.endswith(film.name) for n in names)
+    assert any(n.endswith(".nfo") for n in names) and any(n.endswith("poster.jpg") for n in names)
+    again = client.post(f"/copies/{cid}/delete", follow_redirects=False)
+    assert "Already deleted" in unquote_plus(again.headers["location"])
+
+
+def test_delete_copy_keeps_folder_with_another_copy(web, settings):
+    client, conn = web
+    tid = Matcher(conn, FakeTmdb()).from_tmdb(808)
+    folder = settings.media_root / "movies" / "Shrek (2001) [tmdbid-808]"
+    folder.mkdir(parents=True)
+    a, b = folder / "Shrek - A.mkv", folder / "Shrek - B.mkv"
+    for p in (a, b, folder / "poster.jpg"):
+        p.write_bytes(b"x")
+    with conn:
+        ids = [
+            conn.execute(
+                """INSERT INTO copies (title_id, dub_label, path, source_kind, health)
+                   VALUES (?, ?, ?, 'site', 'ok')""",
+                (tid, label, str(p)),
+            ).lastrowid
+            for label, p in (("A", a), ("B", b))
+        ]
+    jid = jobs.enqueue(conn, "trim", {"copy_id": ids[0]})
+    with conn:
+        conn.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (jid,))
+    r = client.post(f"/copies/{ids[0]}/delete", follow_redirects=False)  # refused while busy
+    assert "job is working" in unquote_plus(r.headers["location"]) and a.exists()
+
+    client.post(f"/copies/{ids[1]}/delete")
+    assert not b.exists() and a.exists() and (folder / "poster.jpg").exists()
+    assert [r[0] for r in conn.execute("SELECT id FROM copies")] == [ids[0]]

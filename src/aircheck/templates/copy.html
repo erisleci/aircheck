@@ -44,6 +44,13 @@
       {% endif %}
     </form>
     {% endif %}
+
+    <h2>Delete</h2>
+    <form method="post" action="/copies/{{ c.id }}/delete" class="actions"
+          onsubmit="return confirm('Delete {{ name | replace("'", "") }}? The file goes to trash/, where it can be fetched back until trash is emptied.')">
+      <button class="danger">Delete this copy</button>
+    </form>
+    <p class="muted small">For a wrong language, a bad file or a copy you don't want. The file and its .nfo move to <code>trash/</code> and the film leaves the catalog and Jellyfin.</p>
   </div>
 </div>
 {% endblock %}

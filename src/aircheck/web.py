@@ -261,6 +261,26 @@ def copy_label(
     return back(to, f"Label saved: {label}." if label else "Label saved.")
 
 
+@router.post("/copies/{copy_id}/delete")
+def copy_delete(request: Request, copy_id: int, conn: sqlite3.Connection = Conn):
+    c = conn.execute("SELECT * FROM copies WHERE id = ?", (copy_id,)).fetchone()
+    if c is None:
+        return back("/", "Already deleted.")
+    t = None
+    if c["title_id"] is not None:
+        t = conn.execute("SELECT * FROM titles WHERE id = ?", (c["title_id"],)).fetchone()
+    name = display_title(t) if t else Path(c["path"]).stem
+    ing = Ingester(request.app.state.settings, conn, Matcher(conn, None), None, refresh=None)
+    try:
+        ing.delete_copy(copy_id)
+    except IngestError as e:
+        return back(f"/copies/{copy_id}", str(e))
+    refresh = request.app.state.refresh
+    if refresh:
+        refresh()
+    return back("/", f"Deleted {name}. The file is in trash/ if you want it back.")
+
+
 @router.post("/titles/{title_id}/other-dub")
 def other_dub(
     title_id: int, want: str = Form(""), next: str = Form("/"), conn: sqlite3.Connection = Conn
