@@ -66,6 +66,8 @@ Dead streams do not always disconnect. Some streams send black, silent placehold
 
 When a spare connection is free, a second capture records the same channel from another source. Wall-clock timestamps cannot align the two captures. Sources lag behind each other by several seconds, stalls leave clock gaps with no lost frames, and reconnects can resend seconds already captured. Instead, the recorder matches 8 seconds of audio from each side of a segment boundary against the backup capture. It cuts any missing stretch from the backup, re-encodes only that patch to match the main stream's codecs and frame layout, and trims duplicated heads.
 
+![TV guide showing an active recording with a pre-recording test clip, a scheduled film, and a completed recording with backup gap fill](docs/images/guide.png)
+
 ### Auto-trim
 
 [`src/aircheck/autotrim.py`](src/aircheck/autotrim.py)
@@ -75,6 +77,10 @@ TV schedules drift, so recordings include 5 to 20 minutes of padding. Black-fram
 Each time you trim a recording by hand, Aircheck stores 60 seconds of timeline audio fingerprint and 45 seconds of 32x18 greyscale video frames at 5 frames per second on each side of both cuts. Once a channel has at least 3 manual film trims, or a show has 3 episode trims, auto-trim searches new recordings for matching audio and requires at least 40% of stored trims to agree. Films anchor to the channel's pre-film and post-film idents because end credits and gaps vary. Episodes pair opening and closing matches separated by the show's median trimmed length within 5%.
 
 After audio matches, auto-trim looks within 25 seconds for the stored 32x18 frames. If the frames land more than 1 second away from the sound, auto-trim refuses to cut and flags the copy as out of sync. Automatic trims never store new training edges, so a bad cut cannot affect later recordings. In leave-one-out tests across 38 manual trims, auto-trim cut 25 cleanly and caught two recordings that were 10 seconds out of sync.
+
+![Trim editor showing 17-frame start and end strips around channel idents and opening titles](docs/images/trim-editor.png)
+
+![Trim queue showing an out-of-sync recording held for review and recent automatic trims with first and last frames and undo controls](docs/images/trim-queue.png)
 
 ### Post-trim checks and rerun swaps
 
