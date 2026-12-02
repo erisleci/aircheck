@@ -1,52 +1,48 @@
-# Aircheck Architecture & System Design
+# Aircheck architecture
 
 ## Goal
 
-Build a self-healing personal archive of broadcast animated films and series (originally created to preserve pre-2013 Albanian-dubbed releases) with as little manual maintenance as possible. Many archival broadcasts air infrequently or survive only on fragile copies, so the system prioritizes **lossless preservation**, **never deleting media on an uncertain match**, and **fail-closed storage checks**.
+Aircheck builds and maintains a personal archive of broadcast animated films and series with minimal manual work. I originally wrote it to preserve pre-2013 Albanian-dubbed releases. Many of these broadcasts air infrequently or survive only as single copies, so the design prioritizes lossless files, keeping unmatched media instead of deleting it, and halting writes when storage is missing.
 
-## Core Decisions
+## Core decisions
 
 | Topic | Decision |
 |---|---|
-| Media server | Jellyfin (strictly read-only view of `/srv/media`) |
-| Services | Docker Compose: `jellyfin` + single-process `aircheck` container |
-| Stack | Python 3.12+, FastAPI, SQLite (WAL mode), server-rendered Jinja2/HTML, FFmpeg, rapidfuzz, faster-whisper |
-| File format | Keep the source stream. Lossless remux to MKV—never re-encode during ingest |
-| Remote access | Tailscale only; no public ports |
-| Backups | Encrypted `restic` nightly snapshots + monthly automated random-file restore verification |
-| TV guide | Standard XMLTV (`.xml` / `.xml.gz` via URL or local path), refreshed every 6 hours |
-| Streams | Standard M3U / MPEG-TS playlists (e.g., local DVB/HDHomeRun/Tvheadend tuners) |
-| Recording | Aircheck records with FFmpeg into 1-minute `.ts` segments; Jellyfin only serves finished files |
-| Source of truth | SQLite catalog (`catalog.db`) for both media inventory and persistent job queue |
+| Media server | Jellyfin with read-only access to `/srv/media` |
+| Services | Docker Compose running `jellyfin` and one `aircheck` container |
+| Stack | Python 3.12+, FastAPI, SQLite in WAL mode, server-rendered Jinja2 HTML, FFmpeg, rapidfuzz, faster-whisper |
+| File format | Keep the original streams. Remux to MKV without re-encoding during ingest |
+| Remote access | Tailscale only, with no public ports |
+| Backups | Nightly encrypted `restic` snapshots and a monthly automated restore test |
+| TV guide | Standard XMLTV `.xml` or `.xml.gz` from a URL or local path, refreshed every 6 hours |
+| Streams | Standard M3U and MPEG-TS playlists from local tuners or user-supplied streams |
+| Recording | Aircheck records with FFmpeg into 1-minute `.ts` segments. Jellyfin serves finished files |
+| Source of truth | SQLite catalog at `catalog.db` for both library metadata and the persistent job queue |
 
----
+## Hardware and storage
 
-## Hardware & Storage Design
-
-Designed for a quiet, single-box home server (e.g., OptiPlex 7070, i7-9700 with QuickSync, 16 GB RAM, internal SSD + external USB 3.0 UASP HDD enclosure):
+Aircheck runs on a single home server such as an OptiPlex 7070 with an i7-9700 for Intel QuickSync, 16 GB of RAM, an internal SSD, and an external USB 3.0 UASP drive enclosure.
 
 | Tier | Mount | Contents |
 |---|---|---|
-| Internal SSD | `/` | OS, Docker, repo |
-| | `/srv/appdata` | Jellyfin config/metadata, Aircheck's SQLite catalog |
+| Internal SSD | `/` | OS, Docker, repository |
+| | `/srv/appdata` | Jellyfin config and metadata, Aircheck's SQLite catalog |
 | | `/srv/scratch` | Active captures, downloads, frame cache, ingest inbox |
-| USB HDD(s) | `/mnt/hdd1` | Standalone ext4 library disk |
-| `mergerfs` pool | `/srv/media` | Pooled library view (`/mnt/hdd1`, expandable later with 1 line in `/etc/fstab`) |
+| USB HDD | `/mnt/hdd1` | Standalone ext4 library disk |
+| `mergerfs` pool | `/srv/media` | Pooled library view over `/mnt/hdd1` and any later disks |
 
-Downloads and recordings write to the SSD first; ingest moves complete MKVs to the HDD pool atomically.
+Downloads and recordings write to the SSD first. Ingest moves complete MKVs to the HDD pool atomically.
 
-### USB Disk Failure Guardrails
+### USB disk rules
 
-An external USB disk can disconnect or fail to mount at boot. If that happens, `/srv/media` silently becomes an empty folder on the boot SSD—filling the OS drive while Jellyfin sees an empty library. Four rules prevent that:
+An external USB disk can disconnect or fail to mount at boot. When that happens, `/srv/media` becomes an empty folder on the boot SSD. Without checks, the app would fill the OS drive and Jellyfin would treat the library as empty. Four rules prevent that:
 
-1. Mount by UUID with `nofail` and `x-systemd.device-timeout=30s` so a missing disk never blocks boot.
-2. Every library disk carries a sentinel marker file (`/mnt/hddN/.aircheck-media`). Ingest, downloads, and backups verify every configured marker before writing; if any is missing, writes halt and `/health` returns HTTP 503.
-3. Containers start only after the disks and `mergerfs` pool are mounted.
-4. `mergerfs` uses `epmfs` (existing path, most free space) with `minfreespace=100G` so multiple dub versions of one film always land in the same folder on the same disk (required by Jellyfin version grouping), while any single disk remains readable standalone on another Linux machine.
+1. Mount each drive by UUID with `nofail` and `x-systemd.device-timeout=30s` so a missing disk does not block boot.
+2. Put a marker file at `/mnt/hddN/.aircheck-media` on every library disk. Ingest, downloads, and backups verify every configured marker before writing. If any marker is missing, writes stop and `/health` returns HTTP 503.
+3. Start the containers only after the disks and the `mergerfs` pool mount.
+4. Configure `mergerfs` with the `epmfs` create policy and `minfreespace=100G`. Multiple dub versions of one film land in the same folder on one disk, which Jellyfin requires for version grouping, while every disk remains a plain ext4 filesystem readable on another Linux machine. Adding a disk later changes one line in `/etc/fstab`.
 
----
-
-## Folder Layout
+## Folder layout
 
 ```text
 /srv/media/
@@ -70,68 +66,73 @@ An external USB disk can disconnect or fail to mount at boot. If that happens, `
   frames/                     # cached JPEG thumbnails for the manual Trim UI
 ```
 
-The `[tmdbid-N]` tag lets Jellyfin match folders deterministically. Files named `<folder> - <label>.mkv` appear in Jellyfin as selectable versions of one film (one per dub studio).
+The `[tmdbid-N]` tag lets Jellyfin match folders without guessing. Files named `<folder> - <label>.mkv` appear in Jellyfin as selectable versions of one film, one per dub studio.
 
----
+## Data model
 
-## Data Model (SQLite WAL)
+Everything lives in one SQLite database at `catalog.db` in WAL mode, managed by 19 numbered SQL migrations:
 
-Everything lives in one SQLite database (`catalog.db`, WAL mode, 19 versioned SQL migrations):
+- `titles` stores movies, shows, and episodes with `tmdb_id`, localized titles, `year`, and `animated`.
+- `aliases` maps normalized alternative titles to a `titles` row along with provenance. Matching checks this table first so you only confirm a title once.
+- `copies` holds one row per file on disk, including `title_id`, `dub_label`, `audio_lang`, resolution, duration, size, `health`, `health_notes`, `needs_trim`, and `needs_episode`.
+- `epg_programmes` and `epg_matches` keep permanent airing history across all configured channels.
+- `programme_kinds` caches film versus series classification per guide title from TMDB, with manual overrides that never get overwritten.
+- `recordings` and `recording_tests` track scheduled, active, and completed captures plus pre-recording 20-second channel probes.
+- `trim_edges` and `auto_trims` store learned ident audio and video signatures from manual trims plus an audit log of automatic trims, including `untrimmed_path` for one-click undo.
+- `copy_checks` and `copy_backups` record post-trim faults such as replays, audio holes, and audio-video sync drift, along with kept reruns eligible for lossless replacement.
+- `jobs` acts as a persistent SQLite job queue with `type`, `payload`, `status`, `attempts`, `run_after`, `progress`, and `last_error` so work survives restarts and crashes.
 
-- `titles`: movies, shows, and episodes (with `tmdb_id`, localized titles, `year`, `animated`).
-- `aliases`: normalized alternative titles pointing to a `titles` row with provenance. Checked first on every match so a manual correction is only made once.
-- `copies`: one row per file on disk (`title_id`, `dub_label`, `audio_lang`, resolution, duration, size, `health`, `health_notes`, `needs_trim`, `needs_episode`).
-- `epg_programmes` & `epg_matches`: full permanent airing history across all configured channels.
-- `programme_kinds`: cached film-vs-series classification per guide title (TMDB movie vs. TV disambiguation, with sticky manual overrides).
-- `recordings` & `recording_tests`: scheduled/active/completed captures and pre-recording 20 s channel health probes.
-- `trim_edges` & `auto_trims`: learned ident audio/video signatures from manual trims and audit log of automatic trims (including `untrimmed_path` for one-click Undo).
-- `copy_checks` & `copy_backups`: post-trim fault reports (replays, audio holes, A/V desync) and kept rerun backups eligible for lossless healing.
-- `jobs`: persistent SQLite job queue (`type`, `payload`, `status`, `attempts`, `run_after`, `progress`, `last_error`) surviving restarts and crashes.
+## Subsystems
 
----
+### Multilingual title matching
 
-## Key Subsystems
+`matcher.py` and `kinds.py` resolve guide and file titles in four steps:
 
-### 1. Multilingual Entity Resolution (`matcher.py`, `kinds.py`)
-1. Exact lookup in `aliases` (lowercased, NFKD diacritics stripped, punctuation/year removed).
-2. TMDB search with `original_title` + `year` when present.
-3. TMDB search with localized title (`sq`), then English title.
-4. `rapidfuzz` similarity against candidate titles across languages.
+1. Look up the normalized title in `aliases`, after lowercasing, stripping NFKD diacritics, and removing punctuation and years.
+2. Search TMDB with `original_title` and `year` when present.
+3. Search TMDB with the localized `sq` title, then the English title.
+4. Score remaining candidates across languages with `rapidfuzz`.
 
-A match is automatic only when a single candidate matches on title and year (±1 year). Everything else routes to the human Review queue; confirming a match inserts an alias permanently.
+A match is automatic only when one candidate matches on title and falls within 1 year of the expected year. Uncertain matches go to the review queue. Confirming a match writes a permanent row to `aliases`.
 
-### 2. Channel-Level Broadcast Recorder (`recorder.py`)
-- **Channel capture, not programme capture:** While any scheduled window (programme + padding) is open on a channel, FFmpeg stream-copies the channel into 1-minute `.ts` files named by Unix timestamp. Back-to-back airings share one connection with full padding, and crashes lose at most the minutes the feed was down.
-- **Pre-recording test clips:** 30 minutes before a scheduled recording, a 20 s probe verifies stream availability and captures a thumbnail.
-- **Stand-in / placeholder detection:** Streams that serve black+silent placeholder video (`YAVG ≤ 18` across ≥95% of frames and `mean_volume ≤ -70 dB`), or burst faster than real time (>30 s more video than elapsed wall time), are dropped and treated as stream failures.
-- **Redundant backup + audio-aligned stitching:** When a spare tuner/connection is idle, a backup capture records the same channel from a second source. When the window closes, segment boundaries are aligned against the backup using **8-second audio fingerprints** instead of wall-clock time—cutting missing stretches from the backup (re-encoding *only* the short patch to match the main stream's exact codec/resolution/interlacing/sample-rate) and trimming duplicated heads on reconnect.
+### Channel-level broadcast recorder
 
-### 3. Timeline-Aware Audio Fingerprinting (`fingerprint.py`)
-Plain Chromaprint collapses packet drops and decoder holes, drifting minutes off wall-clock time on degraded streams. `fingerprint.compute(..., timeline=True)`:
-1. Scans audio packet timestamps with `ffprobe` to find real holes (>50 ms; backwards jumps or jumps >10 min are treated as broken timestamps, not holes).
-2. Computes Chromaprint in parallel 60-second chunks with 3 s warmup margins on each side.
-3. Pads every hole with random 32-bit values so holes never falsely match real audio or other holes, locking index `i` strictly to `start_s + i / ITEMS_PER_S`.
+`recorder.py` records channels rather than individual programmes. While any scheduled window is open on a channel, FFmpeg stream-copies that channel into 1-minute `.ts` files named by Unix timestamp. Back-to-back airings share one connection with full padding, and a crash loses only the minutes the stream was down.
 
-### 4. Few-Shot Auto-Trim & A/V Desync Detection (`autotrim.py`)
-- **Learning:** Every manual trim stores ±60 s of timeline audio fingerprint and ±45 s of **32×18 greyscale video frames (5 fps)** around both cut edges, grouped by channel (films) or show (episodes). Automatic trims never teach, preventing feedback drift.
-- **Films:** Anchor start/end cuts to where the channel's pre/post ident audio stops/starts (requiring ≥40% of stored edges, min 2, to agree within 2 s).
-- **Episodes:** Match intro/credits across the file and select the start/end pair separated by the show's median trimmed episode length (±5%).
-- **Visual confirmation & A/V sync guard:** Searches ±25 s around the audio match for the stored 32×18 frames (skipping flat/dark frames). If the picture lands >1 s away from the audio, auto-trim refuses to cut and flags the copy as out of sync.
+Thirty minutes before a scheduled recording, a 20-second test clip verifies stream availability and captures a thumbnail. During capture, the recorder drops placeholder segments whose luma stays at or below 18 across at least 95% of frames with mean volume at or below -70 dB, as well as segments holding more than 30 seconds more video than elapsed wall time.
 
-### 5. Post-Trim QA & Self-Healing from Reruns (`checks.py`)
-- **Buffer replay detection:** Self-matches the timeline fingerprint (3 s – 10 min lag, skipping low-entropy silence/tones), then verifies with 32×18 moving frames that video also repeated (preventing false positives on looped music under rolling credits).
-- **Audio hole scan:** Flags single dropouts ≥2 s or cumulative micro-dropouts ≥10 s.
-- **Rerun healing:** Dropped episode reruns stay in `trash/repeats/` for 3 days and are linked in `copy_backups`. If the archived copy has a replay or ≥3 s gap, and the rerun is clean and covers the whole episode, the matching stretch is losslessly cut from the rerun to replace the damaged file.
-- **Deleting by hand:** a copy's page has "Delete this copy" (with a confirm). The file and .nfo move to `trash/` (and a film folder left with only artwork too), the catalog row is removed with its checks, trims and episode links, queued jobs for it are cancelled, and Jellyfin refreshes. Refused while a job is running on the copy.
+When a spare connection is free, a second capture records the same channel from another source. When the recording window closes, the recorder aligns every segment boundary against the backup capture using 8-second audio fingerprints instead of wall-clock timestamps. It cuts missing stretches from the backup, re-encodes only those short patches to match the main stream's codecs, resolution, interlacing, and sample rate, and trims duplicated heads after reconnects.
 
-### 6. Unnumbered Episodes & Spoken-Language Verification (`series.py`, `langcheck.py`)
-- **Episode repeat detection:** Unnumbered airings are fingerprinted and compared against earlier captures of the same show, requiring matching stretches ≥20 s (ignoring shared theme songs) covering ≥70% of the slot.
-- **Whisper language verification:** When enabled (`--check-lang` or sidecar flag), `faster-whisper` (`small`, int8 on CPU) samples up to 5 distributed 30-second clips, verifies each seek landed, drops clips with <10 s of speech, and computes speech-duration-weighted language probabilities so untranslated songs cannot outvote dialogue.
+### Timeline audio fingerprinting
 
----
+`fingerprint.py` solves timestamp drift in Chromaprint. Plain Chromaprint closes up missing audio packets and decoder drops, drifting minutes off the video clock on degraded streams. `fingerprint.compute(..., timeline=True)` does three things:
 
-## Backups & Recovery
+1. It scans audio packet timestamps with `ffprobe` to find real holes longer than 50 milliseconds. Backwards jumps or jumps over 10 minutes count as broken timestamps rather than holes.
+2. It computes Chromaprint in parallel 60-second chunks with 3-second warmup margins on each side.
+3. It pads every hole with random 32-bit values so holes match neither real audio nor other holes, keeping index `i` at `start_s + i / ITEMS_PER_S`.
 
-- Nightly encrypted `restic` snapshots of `/srv/media/movies`, `/srv/media/unsorted`, `/srv/media/shows`, an online SQLite `.backup` of `catalog.db`, and Jellyfin config.
-- Retention: 7 daily, 4 weekly, 12 monthly.
-- Monthly automated restore drill pulls one random film and the database into a temp directory, verifies integrity, and sends a Telegram status report.
+### Auto-trim and sync checks
+
+`autotrim.py` learns where to cut recordings from manual trims. Every manual trim stores 60 seconds of timeline audio fingerprint and 45 seconds of 32x18 greyscale video frames at 5 frames per second on each side of both cuts, grouped by channel for films and by show for episodes. Automatic trims never store new training edges, so one bad cut cannot affect later trims.
+
+For films, cuts anchor to where the channel's pre-film and post-film ident audio stops and starts. At least 40% of stored edges, with a minimum of 2, must agree within 2 seconds. For episodes, auto-trim matches opening and closing segments across the file and picks the pair separated by the show's median trimmed length within 5%.
+
+After audio matches, auto-trim searches within 25 seconds for the stored 32x18 frames while skipping flat or dark frames. If the matching frames land more than 1 second away from the sound, auto-trim refuses to cut and marks the copy as out of sync.
+
+### Post-trim checks, rerun swaps, and deletion
+
+`checks.py` inspects every trimmed recording for two faults. First, it self-matches the timeline fingerprint at lags from 3 seconds to 10 minutes, skipping low-entropy silence or steady tones, to detect buffer replays. It then verifies with moving 32x18 frames that video also repeated, so looped music under rolling credits does not trigger a false alarm. Second, it flags any single audio packet hole of at least 2 seconds or cumulative short holes totaling 10 seconds or more.
+
+Dropped episode reruns stay in `trash/repeats/` for 3 days and link to the filed copy in `copy_backups`. If the filed copy has a replay or lacks at least 3 seconds, and the rerun is clean across the full episode, Aircheck cuts the matching stretch losslessly from the rerun and moves the damaged file to trash.
+
+Each copy page also has a manual "Delete this copy" action behind a confirmation prompt. It moves the video file and its `.nfo` to `trash/`, removes a film folder that only has artwork left, deletes the catalog row along with its checks, trims, and episode links, cancels queued jobs for that copy, and refreshes Jellyfin. Deletion is refused while a job is running on the copy.
+
+### Unnumbered episodes and language verification
+
+`series.py` handles TV guide listings that omit episode numbers. Unnumbered airings are fingerprinted and compared against earlier captures of the same show, requiring matching stretches of at least 20 seconds so shared theme songs do not count. Matches covering at least 70% of the slot drop automatically.
+
+`langcheck.py` verifies spoken language when `--check-lang` or the sidecar flag is set. `faster-whisper` runs the `small` model in int8 on CPU across up to 5 clips of 30 seconds spread through the file. It verifies each seek landed, discards clips with under 10 seconds of speech, and weights language probabilities by speech duration so untranslated songs cannot outvote dialogue.
+
+## Backups and recovery
+
+Nightly encrypted `restic` snapshots back up `/srv/media/movies`, `/srv/media/unsorted`, `/srv/media/shows`, an online SQLite `.backup` of `catalog.db`, and Jellyfin config. Retention keeps 7 daily, 4 weekly, and 12 monthly snapshots. A monthly automated job restores one random film and the database into a temporary directory, verifies them, and sends a Telegram status report.

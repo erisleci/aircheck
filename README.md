@@ -1,129 +1,140 @@
 # Aircheck
 
-A self-healing personal archival pipeline for capturing, verifying, trimming, and cataloging broadcast media—built originally to preserve vanishing pre-2013 Albanian-dubbed animated films and series on a single low-power home server.
+Aircheck records live TV broadcasts, repairs broken captures, and files films and episodes into a Jellyfin library. I built it to archive pre-2013 Albanian-dubbed animated films and series on a single home server.
 
-Broadcast feeds drop packets, replay stale buffers, ship without episode numbers, mix dubbed and subtitled airings, and wrap programs in inconsistent station bumpers. Aircheck turns unreliable MPEG-TS streams and local inbox files into a clean, lossless, multi-version Jellyfin library using **Python, FastAPI, SQLite, HTMX, FFmpeg, Chromaprint, and Whisper**.
-
----
+It runs as one Python process backed by SQLite, FastAPI, Jinja2, FFmpeg, Chromaprint, and faster-whisper. It reads a standard XMLTV guide and M3U playlists, watches a local inbox for existing files, and gives Jellyfin read-only access to the media disk.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Inputs["User-Supplied Inputs"]
-        XMLTV["XMLTV TV Guide"]
-        TS["M3U / MPEG-TS Streams"]
-        Inbox["Local Inbox (VHS/DVD rips)"]
+    subgraph Inputs
+        XMLTV["XMLTV guide"]
+        TS["M3U / MPEG-TS streams"]
+        Inbox["Local inbox"]
     end
 
-    subgraph Capture["Capture & Self-Healing"]
-        Rec["Channel Recorder<br/>(1-min .ts segments)"]
-        Stitch["Audio-Aligned Stitcher<br/>(backup fill & replay cut)"]
+    subgraph Capture
+        Rec["Channel recorder<br/>1-minute .ts segments"]
+        Stitch["Audio-aligned join<br/>backup fill and replay cut"]
     end
 
-    subgraph Pipeline["Ingest, Verification & QA"]
-        Match["Multilingual Matcher<br/>(Aliases → TMDB → Fuzzy)"]
-        Lang["Whisper Language Check<br/>(speech-weighted clips)"]
-        Remux["Lossless MKV Remux<br/>+ NFO metadata"]
-        Trim["Few-Shot Auto-Trim<br/>(audio + 32×18 frames)"]
-        QA["Post-Trim QA<br/>(replay/hole scan + rerun heal)"]
+    subgraph Ingest
+        Match["Title matcher<br/>aliases, TMDB, fuzzy"]
+        Lang["Whisper language check"]
+        Remux["Lossless MKV remux<br/>and NFO metadata"]
+        Trim["Auto-trim<br/>audio and 32x18 frames"]
+        Check["Post-trim checks<br/>replays, holes, rerun swap"]
     end
 
-    subgraph Storage["Storage & Interfaces"]
-        DB[("SQLite WAL<br/>Catalog + Job Queue")]
-        Disk["mergerfs Media Pool<br/>(read-only to Jellyfin)"]
-        UI["Web UI + Telegram Bot"]
+    subgraph Storage
+        DB[("SQLite WAL<br/>catalog and job queue")]
+        Disk["mergerfs media pool<br/>read-only to Jellyfin"]
+        UI["Web UI and Telegram"]
         JF["Jellyfin"]
     end
 
     XMLTV --> Match --> Rec
     TS --> Rec --> Stitch --> Remux
     Inbox --> Match --> Lang --> Remux
-    Remux --> Trim --> QA --> Disk
+    Remux --> Trim --> Check --> Disk
     Remux <--> DB
-    QA <--> DB
+    Check <--> DB
     DB <--> UI
     Disk --> JF
 ```
 
----
+## How it works
 
-## Engineering Problems & Design Decisions
+Full architecture notes and table definitions live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The main pieces exist to handle specific problems in real broadcast captures.
 
-Most of the design came directly from real broadcast failure modes rather than theory. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design document.
+### Timeline audio fingerprints
 
-### 1. Timeline-Aware Audio Fingerprinting ([`src/aircheck/fingerprint.py`](src/aircheck/fingerprint.py))
-* **Problem:** Standard Chromaprint collapses missing audio packets and decoder drops. On a degraded broadcast, the fingerprint drifts up to **20 minutes off the real video clock** by the end of a film.
-* **Solution:** Scan audio packet timestamps with `ffprobe` to locate holes (>50 ms, ignoring broken clock jumps >10 min), compute Chromaprint in parallel 60-second chunks (with 3 s seek-warmup margins), and pad every hole with **random 32-bit filler**—preventing holes from matching real audio or each other while keeping every index locked to wall-clock time.
+[`src/aircheck/fingerprint.py`](src/aircheck/fingerprint.py)
 
-### 2. Audio-Aligned Broadcast Stitching & Fake-Stream Detection ([`src/aircheck/recorder.py`](src/aircheck/recorder.py))
-* **Problem:** Live feeds fail in subtle ways: back-to-back programs collide when recorded per show; dead feeds send black/silent placeholder loops (sometimes at download speed, faster than real time); and wall-clock timestamps can't align a main capture with a backup capture because feeds lag by seconds, stall without losing frames, or resend duplicate buffers on reconnect.
-* **Solution:**
-  * Record *channels* into 1-minute `.ts` segments so back-to-back programs share one stream with full padding.
-  * Drop black+silent chunks (`luma ≤ 18`, `≤ -70 dB`) and chunks whose video duration exceeds elapsed wall time by >30 s.
-  * Stitch every segment boundary against a redundant backup capture by **matching 8-second audio fingerprints** instead of timestamps—cutting exact missing stretches from the backup (re-encoding *only* the patch to match the main stream's codec/resolution/interlacing) and trimming duplicated heads automatically.
+Plain Chromaprint decodes audio continuously and closes up gaps where packets went missing. On a rough recording, the fingerprint drifted 20 minutes ahead of the video clock by the end of a film.
 
-### 3. Few-Shot Auto-Trim with Free A/V Desync Detection ([`src/aircheck/autotrim.py`](src/aircheck/autotrim.py))
-* **Problem:** Broadcast schedules are loose, leaving 5–20 minutes of padding. Simple black-frame or silence detection misfires constantly on animated films.
-* **Solution:** Each manual trim stores ±60 s of timeline audio fingerprint and ±45 s of **32×18 greyscale video frames (5 fps)** around the cuts. Once a channel (films) or show (episodes) has ≥3 manual trims, new recordings match channel bumpers / show intros by sound (requiring ≥40% consensus) and confirm them visually with the tiny frames.
-  * **Films vs. episodes:** Film cuts anchor to the channel ident (ignoring variable credits/black gaps); episodes pair openings and endings separated by one median episode length (±5%).
-  * **Free A/V desync detection:** If matching video frames appear >1 s away from their audio, auto-trim refuses to cut and flags the file as out of sync.
-  * **No feedback drift:** Automatic trims never train new edges.
-  * **Validation:** Leave-one-out testing on 38 manual trims auto-trimmed 25 cleanly and caught two 10-second A/V desyncs automatically.
+Aircheck scans packet timestamps with ffprobe to find gaps longer than 50 milliseconds, while ignoring backwards jumps or jumps over 10 minutes as broken clocks. It computes Chromaprint in parallel 60-second chunks with a 3-second margin on each side, then inserts random 32-bit values into every gap. Random filler never matches real audio or another gap, and every index stays tied to the file's real timestamp.
 
-### 4. Post-Trim Fault Detection & Self-Healing from Reruns ([`src/aircheck/checks.py`](src/aircheck/checks.py))
-* **Problem:** Upstream feed hiccups can silently inject a 5–30 second buffer replay or drop audio packets without crashing FFmpeg.
-* **Solution:** Search each trimmed file's timeline fingerprint against itself (3 s – 10 min lag) for repeated audio, then require **moving video frames to repeat too** (preventing false positives from looped credits music). When a rerun of the same episode airs later, it is aligned by audio; if the saved copy has a replay or ≥3 s gap and the rerun is clean, the clean stretch is losslessly swapped in and the damaged file moves to trash.
+### Channel recording and audio-aligned joins
 
-### 5. Unnumbered Episodes & Spoken-Language Verification ([`src/aircheck/series.py`](src/aircheck/series.py), [`src/aircheck/langcheck.py`](src/aircheck/langcheck.py))
-* **Rerun deduplication:** Only ~12% of TV guide listings carry episode numbers. Unnumbered recordings are fingerprinted and compared against prior recordings of the same show, ignoring shared stretches under 20 seconds (opening/closing theme songs). Matches covering ≥70% drop automatically; genuinely new airings go to a frame-strip human tagging UI.
-* **Dub vs. subtitled check:** `faster-whisper` (`small`, int8 on CPU) checks up to 5 distributed 30-second clips, discarding clips with <10 s of speech (where guesses approach random) and weighting language probabilities by speech duration so untranslated songs can't outvote dialogue.
+[`src/aircheck/recorder.py`](src/aircheck/recorder.py)
 
-### 6. Boring, Resilient Operations ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md))
-* **Single process + SQLite WAL:** Catalog and persistent job queue in one database—survives crashes and power cuts without Redis, Celery, or Postgres.
-* **USB storage guardrails:** External drives carry a `.aircheck-media` sentinel file checked before every write so an unmounted disk never silently fills the boot SSD; `mergerfs` (`epmfs`) keeps multi-version dubs grouped on one drive while allowing 1-line drive expansion.
-* **Archive-first safety:** Lossless remux-only ingest, Jellyfin mounts media strictly read-only, bad matches route to `unsorted/` (never deleted), and encrypted `restic` backups include an automated monthly random-file restore test.
+Recording per programme causes back-to-back films on one channel to clash over start and end padding. Instead, the recorder captures each active channel into 1-minute `.ts` segments named by Unix timestamp and assembles each programme when its window ends.
 
----
+Dead streams do not always disconnect. Some streams send black, silent placeholder video, or dump minutes of black video at download speed. The recorder drops any segment whose luma stays at or below 18 with volume at or below -70 dB, or whose duration exceeds elapsed wall time by more than 30 seconds.
 
-## R&D Experiment: Subtitle-Aligned Voice Matching ([`experiments/voice-matching/`](experiments/voice-matching/README.md))
+When a spare connection is free, a second capture records the same channel from another source. Wall-clock timestamps cannot align the two captures. Sources lag behind each other by several seconds, stalls leave clock gaps with no lost frames, and reconnects can resend seconds already captured. Instead, the recorder matches 8 seconds of audio from each side of a segment boundary against the backup capture. It cuts any missing stretch from the backup, re-encodes only that patch to match the main stream's codecs and frame layout, and trims duplicated heads.
 
-An exploratory prototype testing whether uncredited voice actors could be identified by aligning English hard-of-hearing subtitles to Albanian dub audio via Silero VAD + automatic PAL 25 fps speed estimation (`1.0427×`), then clustering speaker embeddings (`wespeaker`, `eres2net`, with and without Demucs vocal separation).
+### Auto-trim
 
-* **What worked:** Cross-language lip-timing alignment locked within **0.1 s** across every 8-minute block (even with PAL speedup and a 206-second alternate intro).
-* **What didn't:** Off-the-shelf speaker-embedding models scored near chance on 1–2 s stylized cartoon lines where one actor voices multiple characters. Documented with full leave-one-out benchmarks and paused rather than shipping an unreliable feature.
+[`src/aircheck/autotrim.py`](src/aircheck/autotrim.py)
 
----
+TV schedules drift, so recordings include 5 to 20 minutes of padding. Black-frame and silence detectors misfire on animated films.
 
-## Quickstart
+Each time you trim a recording by hand, Aircheck stores 60 seconds of timeline audio fingerprint and 45 seconds of 32x18 greyscale video frames at 5 frames per second on each side of both cuts. Once a channel has at least 3 manual film trims, or a show has 3 episode trims, auto-trim searches new recordings for matching audio and requires at least 40% of stored trims to agree. Films anchor to the channel's pre-film and post-film idents because end credits and gaps vary. Episodes pair opening and closing matches separated by the show's median trimmed length within 5%.
 
-No tuner or TV guide is required to run the pipeline locally:
+After audio matches, auto-trim looks within 25 seconds for the stored 32x18 frames. If the frames land more than 1 second away from the sound, auto-trim refuses to cut and flags the copy as out of sync. Automatic trims never store new training edges, so a bad cut cannot affect later recordings. In leave-one-out tests across 38 manual trims, auto-trim cut 25 cleanly and caught two recordings that were 10 seconds out of sync.
+
+### Post-trim checks and rerun swaps
+
+[`src/aircheck/checks.py`](src/aircheck/checks.py)
+
+After every trim, Aircheck scans the copy for two faults that leave FFmpeg with a zero exit code. First, it compares the timeline fingerprint against itself at lags from 3 seconds to 10 minutes to spot buffer replays where the source sent the same stretch twice. It then checks that moving 32x18 video frames also repeated, so looped music under rolling credits does not trigger a false alarm. Second, it flags any single audio packet hole of at least 2 seconds, or short holes totaling 10 seconds or more.
+
+When an episode airs again, ingest drops the rerun into `trash/repeats/` for 3 days and links it to the filed copy. The checker aligns the rerun by sound. If the filed copy has a replay or misses at least 3 seconds, and the rerun is clean across the whole episode, Aircheck copies that stretch losslessly from the rerun and moves the damaged file to trash.
+
+### Unnumbered episodes and language checks
+
+[`src/aircheck/series.py`](src/aircheck/series.py), [`src/aircheck/langcheck.py`](src/aircheck/langcheck.py)
+
+Roughly 12% of TV guide episode listings include season and episode numbers. Aircheck fingerprints unnumbered recordings and compares them against earlier captures of the same show, ignoring matches shorter than 20 seconds so shared theme songs do not count. If matches cover at least 70% of the slot, Aircheck drops the repeat. New airings wait on a web page that shows frame thumbnails alongside TMDB episode summaries.
+
+Some channels mix dubbed films with subtitled English broadcasts without marking the language in the guide. When language checking is enabled, `faster-whisper` runs the `small` model in int8 on CPU across up to 5 clips of 30 seconds spread through the file. It discards clips with under 10 seconds of speech, where Whisper guesses close to random, and weights language probabilities by speech duration so untranslated songs cannot outvote Albanian dialogue.
+
+### Storage and operations
+
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+
+The catalog and the persistent job queue live in one SQLite database in WAL mode, so scheduled recordings, trims, and ingests survive crashes and reboots without Redis or Postgres. Ingest remuxes to MKV without re-encoding, mounts the library read-only in Jellyfin, and sends unmatched files to `unsorted/` rather than deleting them.
+
+External USB drives hold a `.aircheck-media` marker file checked before every write. If a drive fails to mount, writes stop and `/health` returns HTTP 503 instead of filling the boot SSD. Drives sit behind `mergerfs` with the `epmfs` create policy so multiple dub versions of one film stay in the same folder on one disk, and adding a drive later changes one line in `/etc/fstab`. Nightly `restic` backups encrypt the library and catalog, and a monthly job restores one random film and the database to verify them.
+
+## Voice-matching experiment
+
+[`experiments/voice-matching/`](experiments/voice-matching/README.md)
+
+I tested whether uncredited Albanian voice actors could be identified from audio by aligning English hard-of-hearing subtitles to Albanian dub audio. Alignment used Silero VAD and automatic PAL 25 frames-per-second speed detection at 1.0427x, followed by `wespeaker` and `eres2net` speaker embeddings.
+
+Cross-language alignment locked within 0.1 seconds across every 8-minute block, including a PAL-sped-up film with a 206-second alternate intro. Off-the-shelf speaker models scored near chance on 1 to 2 seconds of stylized cartoon speech, even after removing music with Demucs. I left the prototype in `experiments/` with its leave-one-out numbers and paused work on it instead of shipping unreliable cast guesses.
+
+## Running locally
+
+You do not need a tuner or TV guide to test the pipeline:
 
 ```bash
 cp .env.example .env       # optionally add TMDB_API_KEY, XMLTV_URL, STREAM_1_M3U_URL
 uv sync
 uv run pytest
-uv run aircheck            # starts Web UI on :8080 and watches scratch/inbox/
+uv run aircheck            # starts the web UI on :8080 and watches scratch/inbox/
 ```
 
 Common CLI commands:
 
 ```bash
-uv run aircheck ingest FILE --check-lang    # ingest a local file now
+uv run aircheck ingest FILE --check-lang    # ingest one local file now
 uv run aircheck match --sq "Mbreti Luan" --year 1994
-uv run aircheck epg refresh                 # read XMLTV guide and schedule recordings
+uv run aircheck epg refresh                 # read the XMLTV guide and schedule recordings
 uv run aircheck autotrim plan               # preview automatic ident-based cuts
-uv run aircheck check --all --swap          # scan trimmed recordings for replays/holes
+uv run aircheck check --all --swap          # scan trimmed recordings for replays and holes
 ```
 
-To run with Jellyfin in Docker:
+To run Aircheck with Jellyfin in Docker:
 
 ```bash
 ./aircheckctl start
 ./aircheckctl status
 ```
-
----
 
 ## License
 
