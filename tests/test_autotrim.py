@@ -122,3 +122,25 @@ def test_too_few_trims_to_learn_from(parts, conn, tmp_path):
     other = add_copy(conn, recording(parts, tmp_path / "r1.mkv", 1), 1)
     p = autotrim.plan(conn, copy(conn, other))
     assert not p.sure and "only 1 trims" in p.why
+
+
+def test_unknown_channel_recording_tries_learned_channels(parts, conn, tmp_path):
+    for i in range(3):
+        cid = add_copy(conn, recording(parts, tmp_path / f"r{i}.mkv", i), i)
+        assert autotrim.learn(conn, copy(conn, cid), tmp_path / f"r{i}.mkv", 50.0, 140.0) == 2
+
+    rec_path = recording(parts, tmp_path / "external.mkv", 5)
+    with conn:
+        cid = conn.execute(
+            """INSERT INTO copies (path, duration_s, source_kind, source_ref, health, needs_trim)
+               VALUES (?, 190, 'site', 'files:deadbeef', 'ok', 1)""",
+            (str(rec_path),),
+        ).lastrowid
+
+    p = autotrim.plan(conn, copy(conn, cid))
+    assert p.sure, p.why
+    assert any("matched testchannel" in note for note in p.notes), p.notes
+    assert 47.0 <= p.start_s <= 50.0, p
+    assert 140.0 <= p.end_s <= 143.0, p
+    # Unknown-channel copies must not teach channel edges.
+    assert autotrim.learn(conn, copy(conn, cid), rec_path, 50.0, 140.0) == 0

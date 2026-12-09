@@ -150,16 +150,17 @@ def test_unmatched_goes_to_unsorted_and_is_kept(env):
     assert r2.path.name == "random home video (2).mkv"
 
 
-def test_other_language_kept_aside(env):
+def test_other_language_deleted(env):
     s, conn, build, _ = env
     src = make_clip(inbox(s) / "Shrek (2001).mkv")
-    sidecar_path(src).write_text(json.dumps({"tmdb_id": 808, "check_language": True}))
+    sidecar = sidecar_path(src)
+    sidecar.write_text(json.dumps({"tmdb_id": 808, "check_language": True}))
     r = build(FakeDetector(EN)).ingest(src)
     assert r.status == "other_language"
-    assert r.path.parent == s.media_root / "unsorted" / "other-language"
-    assert audio_language(r.path) == "eng"
-    row = conn.execute("SELECT title_id, audio_lang FROM copies").fetchone()
-    assert row["title_id"] is None and row["audio_lang"] == "en"
+    assert r.path is None and r.copy_id is None and r.audio_lang == "en"
+    assert not src.exists() and not sidecar.exists()
+    assert not (s.media_root / "unsorted" / "other-language").exists()
+    assert conn.execute("SELECT count(*) FROM copies").fetchone()[0] == 0
 
 
 def test_unsure_language_is_suspect(env):
@@ -175,6 +176,16 @@ def test_iptv_recording_needs_trim(env):
     s, conn, build, _ = env
     src = make_clip(inbox(s) / "rec.ts")
     sidecar_path(src).write_text(json.dumps({"tmdb_id": 808, "source_kind": "iptv"}))
+    r = build().ingest(src)
+    assert r.status == "filed"
+    assert conn.execute("SELECT needs_trim FROM copies").fetchone()[0] == 1
+
+
+def test_downloaded_recording_needs_trim(env):
+    s, conn, build, _ = env
+    src = make_clip(inbox(s) / "rec.mp4")
+    hints = {"tmdb_id": 808, "source_kind": "site", "needs_trim": True}
+    sidecar_path(src).write_text(json.dumps(hints))
     r = build().ingest(src)
     assert r.status == "filed"
     assert conn.execute("SELECT needs_trim FROM copies").fetchone()[0] == 1
@@ -487,3 +498,24 @@ def test_broken_adts_finds_nothing_in_a_clean_recording(tmp_path):
     from aircheck.ingest import _broken_adts
 
     assert _broken_adts(make_clip(tmp_path / "rec.ts"), 0) == []
+
+
+def test_language_check_skips_damaged_packets():
+    import av
+
+    from aircheck.langcheck import _frames
+
+    class Packet:
+        def __init__(self, frames):
+            self.frames = frames
+
+        def decode(self):
+            if self.frames is None:
+                raise av.error.InvalidDataError(1094995529, "damaged")
+            return self.frames
+
+    class Container:
+        def demux(self, stream):
+            return [Packet([1]), Packet(None), Packet([2])]
+
+    assert list(_frames(Container(), None)) == [1, 2]

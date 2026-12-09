@@ -1269,7 +1269,7 @@ def _run_test(request: Request, conn: sqlite3.Connection, sid: int) -> str:
 
 
 @router.get("/sources", response_class=HTMLResponse)
-def sources_page(request: Request, conn: sqlite3.Connection = Conn):
+def sources_page(request: Request, show: int = 0, conn: sqlite3.Connection = Conn):
     from . import streams
     from .channels import CHANNELS
 
@@ -1285,15 +1285,20 @@ def sources_page(request: Request, conn: sqlite3.Connection = Conn):
         names.setdefault((r["source_id"], r["channel"]), []).append(r["name"])
     rec = request.app.state.recorder
     in_use = rec.in_use() if rec else {}
+    reveal = bool(show)
     items = [
-        {"s": r, "link": streams.masked(r["m3u_url"]), "in_use": in_use.get(r["id"], 0)}
+        {
+            "s": r,
+            "link": streams.masked(r["m3u_url"], reveal=reveal),
+            "in_use": in_use.get(r["id"], 0),
+        }
         for r in rows
     ]
     total = sum(r["max_connections"] for r in rows if r["enabled"])
     return render(
         request, conn, "sources.html",
         items=items, channels=CHANNELS, counts_=counts_, names=names, total=total,
-        now_ts=int(time.time()),
+        now_ts=int(time.time()), show=reveal,
     )  # fmt: skip
 
 

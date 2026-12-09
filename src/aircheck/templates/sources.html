@@ -20,7 +20,12 @@ table.chan th { color: var(--muted); font-weight: 500; border-top: 0; font-size:
 .scroll { overflow-x: auto; }
 </style>
 
-<h1>Stream sources</h1>
+<div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap">
+  <h1>Stream sources</h1>
+  {% if items %}
+  <a class="btn" href="/sources{{ '' if show else '?show=1' }}">{{ 'Hide full URLs' if show else 'Show full URLs' }}</a>
+  {% endif %}
+</div>
 <p class="sub">The recorder takes a channel from the first M3U source (lowest priority number) with a free tuner/connection.
   If a stream fails or stalls it moves on to the next stream, then to the next source.
   Together these allow <b>{{ total }}</b> recording{{ 's' if total != 1 }} at once.</p>

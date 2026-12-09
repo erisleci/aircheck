@@ -128,6 +128,17 @@ class WhisperDetector:
             return result
 
 
+def _frames(container, stream):
+    """Decoded frames, skipping damaged packets: one must not fail the whole import."""
+    import av
+
+    for packet in container.demux(stream):
+        try:
+            yield from packet.decode()
+        except av.error.InvalidDataError:
+            continue
+
+
 def _clip(path: Path, frac: float):
     import av
     import numpy as np
@@ -140,7 +151,7 @@ def _clip(path: Path, frac: float):
             c.seek(int(duration * frac * 1e6))
         rs = av.AudioResampler(format="s16", layout="mono", rate=16000)
         chunks, got, start = [], 0, None
-        for frame in c.decode(stream):
+        for frame in _frames(c, stream):
             if start is None and frame.pts is not None:
                 start = float(frame.pts * stream.time_base)
             for f in rs.resample(frame):

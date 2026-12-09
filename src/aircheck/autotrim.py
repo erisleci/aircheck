@@ -49,6 +49,7 @@ CLUSTER_S = 2.0  # cuts this close are the same cut
 EPISODE_CLUSTER_S = 6.0  # hand cuts after the credits vary more than the idents do
 MIN_RUN_S = 3.0  # shared sound shorter than this proves nothing
 SEARCH_START_S, SEARCH_END_S = 600, 900  # around the guide's start and end
+SEARCH_UNKNOWN_S = 1800  # without a guide slot, search up to 30 min from each end
 FILM_START_WINDOW = (-8.0, 3.5)  # an ident's sound has to end this near the hand cut
 FILM_END_WINDOW = (-3.5, 40.0)  # ... or start this near it
 EPISODE_LEN_TOL = 0.05
@@ -137,6 +138,18 @@ def group(conn: sqlite3.Connection, c: sqlite3.Row) -> tuple[str, int | None] | 
     if not channel or not start.isdigit():
         return None
     return channel, show_of_copy(conn, c)
+
+
+def film_channels(conn: sqlite3.Connection) -> list[str]:
+    """Channels with enough learned film trims to try when a recording's channel isn't known."""
+    rows = conn.execute(
+        """SELECT channel FROM trim_edges WHERE show_id IS NULL
+           GROUP BY channel
+           HAVING sum(kind = 'start') >= ? AND sum(kind = 'end') >= ?
+           ORDER BY count(*) DESC, channel""",
+        (MIN_EDGES, MIN_EDGES),
+    ).fetchall()
+    return [r["channel"] for r in rows]
 
 
 def edges(
@@ -339,75 +352,51 @@ def trim_clock(t: float) -> str:
     return f"{t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}"
 
 
-def plan(conn: sqlite3.Connection, c: sqlite3.Row) -> Plan:
-    """Where to cut copy c, and whether that's sure enough to do unasked."""
-    g = group(conn, c)
-    if g is None:
-        return Plan(why="not a recording")
-    channel, show_id = g
-    episode = show_id is not None
-    starts = edges(conn, channel, show_id, "start", but=c["id"])
-    ends = edges(conn, channel, show_id, "end", but=c["id"])
+def _plan_film(
+    conn: sqlite3.Connection,
+    c: sqlite3.Row,
+    path: Path,
+    fp: list[int],
+    dur: float,
+    channel: str,
+    *,
+    show_channel: bool = False,
+) -> Plan:
+    starts = edges(conn, channel, None, "start", but=c["id"])
+    ends = edges(conn, channel, None, "end", but=c["id"])
     n = min(len(starts), len(ends))
-    what = "this show" if episode else f"films on {channel}"
     if n < MIN_EDGES:
-        return Plan(why=f"only {n} trims of {what} to learn from (needs {MIN_EDGES})")
-    path = Path(c["path"])
-    if not path.exists():
-        return Plan(why="the file isn't on disk")
-    dur = float(c["duration_s"] or 0)
+        return Plan(why=f"only {n} trims of films on {channel} to learn from (needs {MIN_EDGES})")
     need = max(2.0, AGREE * n)
-    fp = sound(path)
     p = Plan()
-
-    if episode:
-        cs = _cuts(_hits(fp, 0.0, starts, "start", True), "start", need, True)
-        ce = _cuts(_hits(fp, 0.0, ends, "end", True), "end", need, True)
-        lens = _episode_lengths(conn, show_id, but=c["id"])
-        if not lens:
-            return Plan(why="no earlier episode of this show was trimmed")
-        length = float(np.median(lens))
-        pairs = [
-            (s, e)
-            for s in cs
-            for e in ce
-            if (1 - EPISODE_LEN_TOL) * length <= e.t - s.t <= (1 + EPISODE_LEN_TOL) * length
-        ]
-        if not pairs:
-            p.start_s = cs[0].t if cs else None
-            p.why = (
-                "no complete episode in it: "
-                f"{len(cs)} opening(s) and {len(ce)} ending(s) heard, none an episode apart"
-            )
-            return p
-        pairs.sort(key=lambda x: (x[0].support + x[1].support, x[0].matched_s + x[1].matched_s))
-        s, e = pairs[-1]
-        if any(abs(o.t - s.t) > length / 2 for o, _ in pairs[:-1]):
-            p.start_s, p.end_s = s.t, e.t
-            p.why = "more than one complete episode in it"
-            return p
-        starts_by, ends_by = [s], [e]
-    else:
+    rec = trim.recording_for(conn, c)
+    file_dur = dur or len(fp) / PER_S
+    if rec is not None:
         gs, ge = trim.suggest(conn, c)
-        lo = max(0.0, gs - SEARCH_START_S)
-        cs = _cuts(
-            _hits(fp[int(lo * PER_S) : int((gs + SEARCH_START_S) * PER_S)], lo, starts,
-                  "start", False),
-            "start", need,
-        )  # fmt: skip
-        lo = max(0.0, ge - SEARCH_END_S)
-        ce = _cuts(
-            _hits(fp[int(lo * PER_S) : int((ge + SEARCH_END_S) * PER_S)], lo, ends, "end", False),
-            "end", need,
-        )  # fmt: skip
-        starts_by = sorted(cs, key=lambda x: (x.support, x.matched_s), reverse=True)
-        ends_by = sorted(ce, key=lambda x: (x.support, x.matched_s), reverse=True)
-        if not starts_by or not ends_by:
-            p.start_s = starts_by[0].t if starts_by else None
-            p.end_s = ends_by[0].t if ends_by else None
-            p.why = f"the idents {'before' if not starts_by else 'after'} the film weren't heard"
-            return p
-        p.start_s, p.end_s = starts_by[0].t, ends_by[0].t
+        s_lo, s_hi = max(0.0, gs - SEARCH_START_S), gs + SEARCH_START_S
+        e_lo, e_hi = max(0.0, ge - SEARCH_END_S), ge + SEARCH_END_S
+    else:
+        span = min(file_dur / 2, SEARCH_UNKNOWN_S) if file_dur else SEARCH_UNKNOWN_S
+        s_lo, s_hi = 0.0, span
+        e_lo, e_hi = max(0.0, file_dur - span), file_dur
+    cs = _cuts(
+        _hits(fp[int(s_lo * PER_S) : int(s_hi * PER_S)], s_lo, starts, "start", False),
+        "start",
+        need,
+    )
+    ce = _cuts(
+        _hits(fp[int(e_lo * PER_S) : int(e_hi * PER_S)], e_lo, ends, "end", False),
+        "end",
+        need,
+    )
+    starts_by = sorted(cs, key=lambda x: (x.support, x.matched_s), reverse=True)
+    ends_by = sorted(ce, key=lambda x: (x.support, x.matched_s), reverse=True)
+    if not starts_by or not ends_by:
+        p.start_s = starts_by[0].t if starts_by else None
+        p.end_s = ends_by[0].t if ends_by else None
+        p.why = f"the idents {'before' if not starts_by else 'after'} the film weren't heard"
+        return p
+    p.start_s, p.end_s = starts_by[0].t, ends_by[0].t
 
     a = _place(path, starts_by, "start", p)
     if a is None:
@@ -415,9 +404,115 @@ def plan(conn: sqlite3.Connection, c: sqlite3.Row) -> Plan:
     b = _place(path, ends_by, "end", p)
     if b is None:
         return p
-    if not episode and trim.recording_for(conn, c) and b - a < 0.5 * (ge - gs):
+    if b - a < 60:
+        p.start_s, p.end_s = a, b
+        p.why = "the cuts came out less than a minute apart"
+        return p
+    if rec is not None and b - a < 0.5 * (ge - gs):
         p.start_s, p.end_s = a, b
         p.why = "the film would come out under half the guide's slot"
+        return p
+    if rec is None and file_dur and b - a < 0.4 * file_dur:
+        p.start_s, p.end_s = a, b
+        p.why = "the cut would leave under 40% of the file"
+        return p
+    if show_channel:
+        p.notes.insert(0, f"matched {channel}")
+    p.start_s = max(0.0, a - MARGIN_S)
+    p.end_s = min(file_dur or b + END_MARGIN_S, b + END_MARGIN_S)
+    p.sure = True
+    return p
+
+
+def plan(conn: sqlite3.Connection, c: sqlite3.Row) -> Plan:
+    """Where to cut copy c, and whether that's sure enough to do unasked."""
+    g = group(conn, c)
+    path = Path(c["path"])
+    dur = float(c["duration_s"] or 0)
+    if g is None:
+        if not c["needs_trim"]:
+            return Plan(why="not a recording")
+        channels = film_channels(conn)
+        if not channels:
+            return Plan(why=f"no channel has {MIN_EDGES} trims to learn from yet")
+        if not path.exists():
+            return Plan(why="the file isn't on disk")
+        fp = sound(path)
+        av_fault: Plan | None = None
+        partial: tuple[str, Plan] | None = None
+        for ch in channels:
+            p = _plan_film(conn, c, path, fp, dur, ch, show_channel=True)
+            if p.sure:
+                return p
+            if p.av_offset_s is not None and av_fault is None:
+                av_fault = p
+            elif (p.start_s is not None or p.end_s is not None) and partial is None:
+                partial = (ch, p)
+        if av_fault is not None:
+            return av_fault
+        if partial is not None:
+            ch, p = partial
+            p.why = f"{ch}: {p.why}"
+            return p
+        return Plan(why=f"no channel's idents were heard ({', '.join(channels)})")
+
+    channel, show_id = g
+    episode = show_id is not None
+    if not episode:
+        starts = edges(conn, channel, None, "start", but=c["id"])
+        ends = edges(conn, channel, None, "end", but=c["id"])
+        n = min(len(starts), len(ends))
+        if n < MIN_EDGES:
+            return Plan(
+                why=f"only {n} trims of films on {channel} to learn from (needs {MIN_EDGES})"
+            )
+        if not path.exists():
+            return Plan(why="the file isn't on disk")
+        return _plan_film(conn, c, path, sound(path), dur, channel)
+
+    starts = edges(conn, channel, show_id, "start", but=c["id"])
+    ends = edges(conn, channel, show_id, "end", but=c["id"])
+    n = min(len(starts), len(ends))
+    if n < MIN_EDGES:
+        return Plan(why=f"only {n} trims of this show to learn from (needs {MIN_EDGES})")
+    if not path.exists():
+        return Plan(why="the file isn't on disk")
+    need = max(2.0, AGREE * n)
+    fp = sound(path)
+    p = Plan()
+
+    cs = _cuts(_hits(fp, 0.0, starts, "start", True), "start", need, True)
+    ce = _cuts(_hits(fp, 0.0, ends, "end", True), "end", need, True)
+    lens = _episode_lengths(conn, show_id, but=c["id"])
+    if not lens:
+        return Plan(why="no earlier episode of this show was trimmed")
+    length = float(np.median(lens))
+    pairs = [
+        (s, e)
+        for s in cs
+        for e in ce
+        if (1 - EPISODE_LEN_TOL) * length <= e.t - s.t <= (1 + EPISODE_LEN_TOL) * length
+    ]
+    if not pairs:
+        p.start_s = cs[0].t if cs else None
+        p.why = (
+            "no complete episode in it: "
+            f"{len(cs)} opening(s) and {len(ce)} ending(s) heard, none an episode apart"
+        )
+        return p
+    pairs.sort(key=lambda x: (x[0].support + x[1].support, x[0].matched_s + x[1].matched_s))
+    s, e = pairs[-1]
+    if any(abs(o.t - s.t) > length / 2 for o, _ in pairs[:-1]):
+        p.start_s, p.end_s = s.t, e.t
+        p.why = "more than one complete episode in it"
+        return p
+    starts_by, ends_by = [s], [e]
+
+    a = _place(path, starts_by, "start", p)
+    if a is None:
+        return p
+    b = _place(path, ends_by, "end", p)
+    if b is None:
         return p
     p.start_s = max(0.0, a - MARGIN_S)
     p.end_s = min(dur or b + END_MARGIN_S, b + END_MARGIN_S)

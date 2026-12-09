@@ -443,6 +443,8 @@ def test_sources_page_add_edit_delete(settings, monkeypatch):
         assert src["m3u_url"] == "http://tuner.local/lineup.m3u?token=secret"
         assert src["max_connections"] == 2
         assert "secret" not in client.get("/sources").text
+        shown = client.get("/sources?show=1").text
+        assert "token=secret" in shown and "Hide full URLs" in shown
         assert conn.execute("SELECT count(*) FROM channel_streams").fetchone()[0] == 1
         r = client.post(
             f"/sources/{src['id']}/edit",

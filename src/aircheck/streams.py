@@ -28,9 +28,9 @@ PROBE_S = 8
 Stream = tuple[str, str, str, int]  # channel key, stream name, url, priority
 
 
-def masked(url: str) -> str:
-    """A source URL safe to display in the UI: query parameters are redacted."""
-    if not url.startswith(("http://", "https://")):
+def masked(url: str, *, reveal: bool = False) -> str:
+    """A source URL safe to display in the UI: query parameters are redacted unless reveal=True."""
+    if reveal or not url.startswith(("http://", "https://")):
         return url
     u = urlparse(url)
     host = u.hostname or u.netloc

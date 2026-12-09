@@ -78,6 +78,9 @@ class Hints:
     check_language: bool = False
     # IPTV recordings start untrimmed; set True for a file you already cut.
     trimmed: bool = False
+    # A downloaded TV recording: it has the channel's promos at its ends, so it waits
+    # on the Trim page like one the app recorded.
+    needs_trim: bool = False
     # IPTV recordings: what the recording lost in the middle of the programme.
     recording_gaps: list[str] = field(default_factory=list)
     # An episode of a followed show (docs/DESIGN.md, "Series"): the show's TMDB TV id,
@@ -174,7 +177,7 @@ def folder_name(t: sqlite3.Row) -> str:
 @dataclass
 class IngestResult:
     status: Status
-    path: Path
+    path: Path | None
     copy_id: int | None = None
     title_id: int | None = None
     health: str | None = None
@@ -228,12 +231,25 @@ class Ingester:
             else:
                 lang = self.detector(src)
                 audio_lang = lang.lang
+                if lang.verdict == "other":
+                    src.unlink(missing_ok=True)
+                    sidecar_path(src).unlink(missing_ok=True)
+                    log.info("deleted %s: detected %s (%s)", src.name, lang.lang, lang.scores)
+                    return IngestResult(
+                        "other_language",
+                        None,
+                        None,
+                        None,
+                        status_health,
+                        audio_lang,
+                        notes + [f"deleted: audio is {lang.lang}"],
+                    )
                 if lang.verdict == "unsure":
                     notes.append("language unsure")
                     if status_health == "ok":
                         status_health = "suspect"
 
-        if hints.show_tmdb_id and not (lang is not None and lang.verdict == "other"):
+        if hints.show_tmdb_id:
             return self._ingest_episode(src, hints, p, status_health, notes, audio_lang)
 
         # match
@@ -243,13 +259,8 @@ class Ingester:
         # destination
         trash_old: sqlite3.Row | None = None
         title_row = None
-        if lang is not None and lang.verdict == "other":
-            status: Status = "other_language"
-            dest = self._unique(
-                self.s.media_root / "unsorted" / "other-language", self._loose_name(hints, src)
-            )
-        elif title_id is None:
-            status = "unsorted"
+        if title_id is None:
+            status: Status = "unsorted"
             dest = self._unique(self.s.media_root / "unsorted", self._loose_name(hints, src))
         else:
             title_row = self.conn.execute(
@@ -306,7 +317,7 @@ class Ingester:
 
         # catalog
         review = None
-        if status in ("unsorted", "other_language"):
+        if status == "unsorted":
             review = json.dumps(
                 {"hints": asdict(hints), "candidates": [asdict(c) for c in candidates]},
                 ensure_ascii=False,
@@ -329,7 +340,7 @@ class Ingester:
                     hints.source_kind,
                     hints.source_ref,
                     status_health,
-                    int(hints.source_kind == "iptv" and not hints.trimmed),
+                    int(hints.needs_trim or (hints.source_kind == "iptv" and not hints.trimmed)),
                     review,
                     json.dumps(notes, ensure_ascii=False) if notes else None,
                     json.dumps(lang.to_json()) if lang else None,
@@ -377,6 +388,7 @@ class Ingester:
         hints.source_kind = c["source_kind"]
         hints.source_ref = c["source_ref"] or hints.source_ref
         hints.trimmed = not c["needs_trim"]
+        hints.needs_trim = bool(c["needs_trim"])
         result = self.ingest(src, hints)
         old_nfo = src.with_suffix(".nfo")
         with self.conn:
