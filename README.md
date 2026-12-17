@@ -6,16 +6,16 @@
 
 Self-healing broadcast archival pipeline that records live TV, repairs broken captures, and files films and episodes into a Jellyfin library. I built it to archive pre-2013 Albanian-dubbed animated films and series on a single home server.
 
-It runs as one Python process backed by SQLite, FastAPI, Jinja2, FFmpeg, Chromaprint, and faster-whisper. It reads a standard XMLTV guide and M3U playlists, watches a local inbox for existing files, and gives Jellyfin read-only access to the media disk.
+It runs as one Python process backed by SQLite, FastAPI, Jinja2, FFmpeg, Chromaprint, `faster-whisper`, and Gemini/OpenAI vision models. It reads a standard XMLTV guide and M3U playlists, watches guide-less channels with AI vision, monitors a local inbox, and gives Jellyfin read-only access to the media disk.
 
 ## Key capabilities
 
-- **Channel-level DVR with audio-aligned gap fill** — captures active channels into 1-minute `.ts` segments, drops silent/black placeholder feeds, and patches dropouts or buffer replays from a backup stream aligned by audio fingerprints.
-- **Learned auto-trim with A/V sync guard** — learns channel idents and show intros from manual trims using timeline Chromaprint + 32x18 greyscale video frames, refusing to cut if audio and video drift by more than 1 second.
-- **Post-trim verification & lossless rerun swaps** — detects buffer replays and audio packet holes after trimming and swaps damaged stretches from clean reruns automatically.
-- **Unnumbered episode deduplication & spoken-language checks** — fingerprints unnumbered TV airings to drop repeats by audio and uses CPU `faster-whisper` (int8) to verify spoken language when broadcasts mix dubbed and subtitled audio.
-- **Continuous EPG-less channel watch** — captures guide-less channels into a rolling segment buffer, builds 3x2 frame contact sheets for Gemini or OpenAI/ChatGPT vision identification with blind secondary verification, and exports completed wanted films automatically.
-- **Crash-safe single-node operations** — one SQLite WAL database for catalog and persistent job queue, storage mount-marker guards (`/health` returns HTTP `503` if a disk disappears), lossless MKV remuxing, and encrypted `restic` backups.
+- **Channel-level DVR with audio-aligned gap fill** — records active channels in 1-minute `.ts` segments, drops silent/black feeds, and patches dropouts from a backup stream aligned by audio.
+- **AI continuous channel watch** — watches guide-less channels via 3x2 frame contact sheets sent to Gemini or OpenAI vision models with blind secondary verification and adaptive probe intervals.
+- **Learned auto-trim with A/V sync guard** — learns channel idents and show intros from manual trims using audio fingerprints and 32x18 video frames, holding copies that drift out of sync.
+- **Post-trim verification & lossless rerun swaps** — spots buffer replays and audio holes after trimming and patches damaged stretches from clean reruns automatically.
+- **Unnumbered episode deduplication & language checks** — drops repeat TV airings by audio and verifies spoken language on CPU with `faster-whisper`.
+- **Crash-safe single-node operations** — one SQLite WAL database for catalog and job queue, mount-marker guards (`/health` returns `503` if a disk disappears), lossless MKV remuxing, and encrypted `restic` backups.
 
 ## Architecture
 
@@ -29,6 +29,7 @@ flowchart LR
 
     subgraph Capture
         Rec["Channel recorder<br/>1-minute .ts segments"]
+        Watch["AI channel watch<br/>3x2 contact sheets & vision LLM"]
         Stitch["Audio-aligned join<br/>backup fill and replay cut"]
     end
 
@@ -49,6 +50,8 @@ flowchart LR
 
     XMLTV --> Match --> Rec
     TS --> Rec --> Stitch --> Remux
+    TS --> Watch --> Match
+    Watch --> Remux
     Inbox --> Match --> Lang --> Remux
     Remux --> Trim --> Check --> Disk
     Remux <--> DB
@@ -80,6 +83,20 @@ Dead streams do not always disconnect. Some streams send black, silent placehold
 When a spare connection is free, a second capture records the same channel from another source. Wall-clock timestamps cannot align the two captures. Sources lag behind each other by several seconds, stalls leave clock gaps with no lost frames, and reconnects can resend seconds already captured. Instead, the recorder matches 8 seconds of audio from each side of a segment boundary against the backup capture. It cuts any missing stretch from the backup, re-encodes only that patch to match the main stream's codecs and frame layout, and trims duplicated heads.
 
 ![TV guide showing an active recording with a pre-recording test clip, a scheduled film, and a completed recording with backup gap fill](docs/images/guide.png)
+
+### Continuous AI channel watch
+
+[`src/aircheck/watch.py`](src/aircheck/watch.py), [`src/aircheck/openai_auth.py`](src/aircheck/openai_auth.py)
+
+Some channels have no XMLTV guide or publish unreliable schedules. For those channels, Aircheck streams a dedicated `watch_only` source continuously into a rolling buffer of 1-minute `.ts` segments without interfering with scheduled recordings.
+
+Every few minutes, it extracts up to 6 non-flat frames from recent segments, stitches them into a compact 3x2 JPEG contact sheet (~45 KB), and asks a vision model (Gemini API or OpenAI/ChatGPT via OAuth PKCE) what is airing. Visual recognition works regardless of dubbing language and ignores channel logos.
+
+To keep token usage low and avoid false triggers:
+
+- **Adaptive probing:** checks every 5 minutes by default, relaxes to 20–25 minutes while cruising inside a confirmed film, and tightens again near the expected end or during ad breaks.
+- **Blind secondary verification:** wanted, uncertain, or bouncing detections are double-checked by a stronger secondary model without prior film context so bad guesses do not trigger exports.
+- **Boundary refinement:** once a wanted film ends (tolerating commercial breaks up to 15 minutes), boundary segments are scanned with FFmpeg `blackdetect` to refine the cut before joining the segments and queueing them for normal ingest.
 
 ### Auto-trim
 
@@ -133,7 +150,8 @@ Cross-language alignment locked within 0.1 seconds across every 8-minute block, 
 |---|---|
 | Runtime & web | Python 3.12+, FastAPI, Uvicorn, server-rendered Jinja2 HTML |
 | State & job queue | SQLite (WAL mode, 23 SQL migrations) |
-| Media & signal processing | FFmpeg / ffprobe, Chromaprint, PyAV, `faster-whisper` (int8 CPU) |
+| Media & signal processing | FFmpeg / ffprobe, Chromaprint, PyAV |
+| Vision & speech AI | Gemini API, OpenAI/ChatGPT (OAuth PKCE), `faster-whisper` (int8 CPU) |
 | Metadata & matching | TMDB API, `rapidfuzz`, Jellyfin `.nfo` sidecars |
 | Operations | Docker Compose, `mergerfs`, `restic`, optional Telegram notifications |
 
