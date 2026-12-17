@@ -7,6 +7,7 @@ file through ingest again) becomes a job, so a page never waits on ffmpeg.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import time
@@ -17,10 +18,10 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from . import db, jobs, media, reference, sources, tracker, trim, window
+from . import db, jobs, media, reference, sources, tracker, trim, watch, window
 from .ingest import Ingester, IngestError
 from .matcher import Matcher, Query, search
 from .tmdb import is_tv_link, parse_tmdb_ref
@@ -139,6 +140,7 @@ def counts(conn: sqlite3.Connection, year_cutoff: int) -> dict[str, int]:
              (SELECT count(*) FROM series_follow) AS following,
              (SELECT count(*) FROM recordings WHERE status = 'recording') AS recording,
              (SELECT count(*) FROM recordings WHERE status = 'scheduled') AS scheduled,
+             (SELECT count(*) FROM stream_watches WHERE enabled = 1) AS watching,
              (SELECT count(*) FROM copies WHERE needs_trim = 1) AS trim""",
         {"cutoff": year_cutoff},
     ).fetchone()
@@ -1086,6 +1088,9 @@ def guide(
             }
         )
 
+    from . import kinds
+
+    unsure = kinds.review(conn, settings.year_cutoff, now)
     latest = conn.execute("SELECT max(last_seen) FROM epg_programmes").fetchone()[0]
     streams = dict(
         conn.execute("SELECT channel, count(*) FROM channel_streams GROUP BY channel").fetchall()
@@ -1096,11 +1101,13 @@ def guide(
         "guide.html",
         rows=rows,
         recs=rec_items,
+        unsure=unsure,
         days=days,
         day=day,
         ch=ch,
         all=all,
         channels=CHANNELS,
+        channel_names={c.key: c.name for c in CHANNELS},
         streams=streams,
         connections=epg.connections(conn),
         latest=latest,
@@ -1136,6 +1143,21 @@ def guide_record(
     return _redirect_msg(back_to, msg)
 
 
+def _set_kind(request: Request, conn: sqlite3.Connection, k: str, kind: str) -> None:
+    """Set by hand whether a title is a film or a series (kinds.py), and follow it up."""
+    from . import epg, kinds
+    from .matcher import Matcher
+
+    kinds.set_by_hand(conn, k, kind)
+    epg.skip_series(conn)
+    settings = request.app.state.settings
+    if kind == "movie" and request.app.state.tmdb is not None:
+        now = int(time.time())
+        epg.match_films(conn, Matcher(conn, request.app.state.tmdb), now - 6 * 3600)
+        if settings.record_wanted:
+            epg.auto_schedule(conn, settings, now)
+
+
 @router.post("/guide/{pid}/kind")
 def guide_kind(
     request: Request,
@@ -1146,22 +1168,31 @@ def guide_kind(
 ):
     """Set by hand whether a title is a film or a series (kinds.py)."""
     from . import epg, kinds
-    from .matcher import Matcher
 
     p = epg.programme(conn, pid)
     if p is None or kind not in ("movie", "series"):
         raise HTTPException(404, "no such programme")
-    k = p["show_key"] or kinds.key(p["title"], p["original_title"])
-    kinds.set_by_hand(conn, k, kind)
-    epg.skip_series(conn)
-    settings = request.app.state.settings
-    if kind == "movie" and request.app.state.tmdb is not None:
-        now = int(time.time())
-        epg.match_films(conn, Matcher(conn, request.app.state.tmdb), now - 6 * 3600)
-        if settings.record_wanted:
-            epg.auto_schedule(conn, settings, now)
+    _set_kind(request, conn, p["show_key"] or kinds.key(p["title"], p["original_title"]), kind)
     what = "a film" if kind == "movie" else "a series"
     return _redirect_msg(back_to, f"{p['title']} is now {what}, for every airing.")
+
+
+@router.post("/guide/unsure")
+def guide_unsure(
+    request: Request,
+    conn: sqlite3.Connection = Conn,
+    key: str = Form(...),
+    kind: str = Form(...),
+    back_to: str = Form("/guide"),
+):
+    """Decide a close call from the Guide page's "Film or series?" list."""
+    from . import kinds
+
+    if kinds.lookup(conn, key) is None or kind not in ("movie", "series"):
+        raise HTTPException(404, "no such title")
+    _set_kind(request, conn, key, kind)
+    what = "a film" if kind == "movie" else "a series"
+    return _redirect_msg(back_to, f"Noted: it's {what}, for every airing.")
 
 
 @router.post("/recordings/{rid}/test")
@@ -1285,16 +1316,20 @@ def sources_page(request: Request, show: int = 0, conn: sqlite3.Connection = Con
         names.setdefault((r["source_id"], r["channel"]), []).append(r["name"])
     rec = request.app.state.recorder
     in_use = rec.in_use() if rec else {}
+    watcher = getattr(request.app.state, "watcher", None)
+    watching = watcher.in_use() if watcher else {}
     reveal = bool(show)
     items = [
         {
             "s": r,
             "link": streams.masked(r["m3u_url"], reveal=reveal),
+            "backups": streams.backups_of(r),
             "in_use": in_use.get(r["id"], 0),
+            "watching": watching.get(r["id"], 0),
         }
         for r in rows
     ]
-    total = sum(r["max_connections"] for r in rows if r["enabled"])
+    total = sum(r["max_connections"] for r in rows if r["enabled"] and not r["watch_only"])
     return render(
         request, conn, "sources.html",
         items=items, channels=CHANNELS, counts_=counts_, names=names, total=total,
@@ -1311,10 +1346,14 @@ def source_add(
     url: str = Form(""),
     max_connections: int = Form(1),
     priority: int | None = Form(None),
+    backups: str = Form(""),
 ):
+    from . import streams
+
     name = name.strip()
     try:
         link = _source_link(playlist or url)
+        backup_urls = "\n".join(streams.parse_backups(backups))
     except ValueError as e:
         return back("/sources", f"Not added: {e}.")
     if not name:
@@ -1328,8 +1367,9 @@ def source_add(
     with conn:
         sid = conn.execute(
             """INSERT INTO iptv_sources (name, m3u_url, kind, max_connections, priority,
-                   enabled, created_at) VALUES (?, ?, 'm3u', ?, ?, 1, unixepoch())""",
-            (name, link, max(1, max_connections), priority),
+                   enabled, created_at, backup_urls)
+               VALUES (?, ?, 'm3u', ?, ?, 1, unixepoch(), ?)""",
+            (name, link, max(1, max_connections), priority, backup_urls),
         ).lastrowid
     msg = "Added. " + _run_test(request, conn, sid)
     return back("/sources", msg)
@@ -1351,7 +1391,11 @@ def source_edit(
     max_connections: int = Form(1),
     priority: int = Form(1),
     enabled: str | None = Form(None),
+    watch_only: str | None = Form(None),
+    backups: str = Form(""),
 ):
+    from . import streams
+
     src = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (sid,)).fetchone()
     if src is None:
         raise HTTPException(404, "no such source")
@@ -1359,6 +1403,7 @@ def source_edit(
     try:
         if url.strip():
             link = _source_link(url)
+        backup_urls = "\n".join(streams.parse_backups(backups))
     except ValueError as e:
         return back("/sources", f"Not saved: {e}.")
     name = name.strip() or src["name"]
@@ -1370,9 +1415,10 @@ def source_edit(
     with conn:
         conn.execute(
             """UPDATE iptv_sources SET name = ?, m3u_url = ?, max_connections = ?,
-                   priority = ?, enabled = ? WHERE id = ?""",
-            (name, link, max(1, max_connections), priority, int(bool(enabled)), sid),
-        )
+                   priority = ?, enabled = ?, watch_only = ?, backup_urls = ? WHERE id = ?""",
+            (name, link, max(1, max_connections), priority, int(bool(enabled)),
+             int(bool(watch_only)), backup_urls, sid),
+        )  # fmt: skip
     msg = "Saved." if link == src["m3u_url"] else "Saved. Test it to read the new link's channels."
     return back("/sources", msg)
 
@@ -1829,3 +1875,265 @@ def aired_page(
         ch=lambda key: names.get(key, key),
         now=now,
     )
+
+
+# ---- continuous channel watch -------------------------------------------------------
+
+
+def _sheet_url(watch_id: int, sheet_path: str | None) -> str | None:
+    if not sheet_path:
+        return None
+    p = Path(sheet_path)
+    if not p.exists():
+        return None
+    return f"/watch/sheets/{watch_id}/{p.name}"
+
+
+@router.get("/watch", response_class=HTMLResponse)
+def watch_page(request: Request, conn: sqlite3.Connection = Conn):
+    from . import openai_auth, recorder
+
+    settings = request.app.state.settings
+    oai_status = openai_auth.OpenAIAuthStore(settings.openai_auth_path).status()
+    oai_models = oai_status["available_models"] or list(openai_auth.PREFERRED_MODELS)
+    if oai_status["model"] not in oai_models:
+        oai_models = [oai_status["model"], *oai_models]
+    rows = conn.execute(
+        """SELECT w.*, s.name AS provider_name, s.watch_only
+           FROM stream_watches w JOIN iptv_sources s ON s.id = w.source_id
+           ORDER BY w.enabled DESC, w.id"""
+    ).fetchall()
+    watches = []
+    for w in rows:
+        cur = (
+            conn.execute(
+                "SELECT * FROM watch_airings WHERE id = ?", (w["current_airing_id"],)
+            ).fetchone()
+            if w["current_airing_id"]
+            else None
+        )
+        last_probe = conn.execute(
+            "SELECT * FROM watch_probes WHERE watch_id = ? ORDER BY id DESC LIMIT 1",
+            (w["id"],),
+        ).fetchone()
+        segs = len(recorder.segments(watch.watch_segments_dir(settings, w["id"])))
+        interval_s, mode = watch.next_probe_interval_s(conn, w, time.time())
+        watches.append(
+            {
+                "w": w,
+                "current": cur,
+                "last_probe": last_probe,
+                "sheet_url": _sheet_url(w["id"], last_probe["sheet_path"]) if last_probe else None,
+                "segments": segs,
+                "next_interval_s": interval_s,
+                "probe_mode": mode,
+            }
+        )
+    airings = conn.execute(
+        """SELECT a.*, w.stream_name FROM watch_airings a
+           JOIN stream_watches w ON w.id = a.watch_id
+           ORDER BY a.started_at DESC LIMIT 40"""
+    ).fetchall()
+    probes_raw = conn.execute(
+        """SELECT p.*, w.stream_name FROM watch_probes p
+           JOIN stream_watches w ON w.id = p.watch_id
+           ORDER BY p.probed_at DESC LIMIT 25"""
+    ).fetchall()
+    probes = [
+        {**dict(p), "sheet_url": _sheet_url(p["watch_id"], p["sheet_path"])} for p in probes_raw
+    ]
+    providers = conn.execute(
+        "SELECT * FROM iptv_sources WHERE enabled = 1 ORDER BY watch_only DESC, priority, id"
+    ).fetchall()
+    return render(
+        request,
+        conn,
+        "watch.html",
+        watches=watches,
+        airings=airings,
+        probes=probes,
+        providers=providers,
+        vision_ready=watch.vision_ready(settings),
+        gemini_ready=settings.gemini_api_key is not None,
+        openai_key_set=settings.openai_api_key is not None,
+        openai_status=oai_status,
+        openai_models=oai_models,
+    )
+
+
+@router.get("/watch/search")
+def watch_search(source_id: int, q: str = "", conn: sqlite3.Connection = Conn):
+    from . import streams
+
+    src = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (source_id,)).fetchone()
+    if src is None:
+        raise HTTPException(404, "no such source")
+    if not q.strip():
+        return JSONResponse({"streams": []})
+    try:
+        hits = streams.search_live_streams(src, q, limit=30)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"could not read source playlist: {e}") from None
+    return JSONResponse(
+        {"streams": [{"name": h.name, "group": h.group, "url": h.url} for h in hits]}
+    )
+
+
+@router.post("/watch")
+def watch_add(
+    request: Request,
+    conn: sqlite3.Connection = Conn,
+    source_id: int = Form(...),
+    stream_name: str = Form(...),
+    stream_url: str = Form(...),
+    probe_interval_s: int = Form(300),
+    keep_hours: int = Form(6),
+    reserve_provider: str | None = Form(None),
+    auto_record: str | None = Form(None),
+):
+    try:
+        watch.create_watch(
+            conn,
+            source_id=source_id,
+            stream_name=stream_name,
+            stream_url=stream_url,
+            reserve_provider=bool(reserve_provider),
+            auto_record=bool(auto_record),
+            probe_interval_s=probe_interval_s,
+            keep_hours=keep_hours,
+        )
+    except ValueError as e:
+        return back("/watch", f"Not added: {e}.")
+    msg = f"Watching {stream_name.strip()}."
+    if reserve_provider:
+        msg += " Source reserved for watching only."
+    return back("/watch", msg)
+
+
+@router.post("/watch/{wid}/toggle")
+def watch_toggle(wid: int, conn: sqlite3.Connection = Conn):
+    w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+    if w is None:
+        raise HTTPException(404, "no such watch")
+    nxt = 0 if w["enabled"] else 1
+    with conn:
+        conn.execute("UPDATE stream_watches SET enabled = ? WHERE id = ?", (nxt, wid))
+    return back("/watch", f"{'Resumed' if nxt else 'Paused'} {w['stream_name']}.")
+
+
+@router.post("/watch/{wid}/probe")
+def watch_probe_now(request: Request, wid: int, conn: sqlite3.Connection = Conn):
+    w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+    if w is None:
+        raise HTTPException(404, "no such watch")
+    watcher = getattr(request.app.state, "watcher", None)
+    if watcher is not None:
+        watcher.trigger_probe(wid)
+        return back("/watch", f"Probe requested for {w['stream_name']}.")
+    return back("/watch", "Background watcher is not running.")
+
+
+@router.post("/watch/{wid}/delete")
+def watch_delete(wid: int, conn: sqlite3.Connection = Conn):
+    with conn:
+        r = conn.execute(
+            "DELETE FROM stream_watches WHERE id = ? RETURNING stream_name", (wid,)
+        ).fetchone()
+    return back("/watch", f"Removed watch for {r['stream_name']}." if r else "Already gone.")
+
+
+@router.post("/watch/airings/{aid}/save")
+def watch_airing_save(request: Request, aid: int, conn: sqlite3.Connection = Conn):
+    air = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (aid,)).fetchone()
+    if air is None:
+        raise HTTPException(404, "no such airing")
+    w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (air["watch_id"],)).fetchone()
+    if w is None:
+        raise HTTPException(404, "no such watch")
+    out = watch.export_airing(conn, request.app.state.settings, w, air)
+    if out is None:
+        return back("/watch", "No buffered segments left for that airing.")
+    return back("/watch", f"Saved {out.name} and queued for ingest.")
+
+
+@router.get("/watch/sheets/{wid}/{name}")
+def watch_sheet(request: Request, wid: int, name: str):
+    if not re.fullmatch(r"\d+(?:-verify)?\.jpg", name):
+        raise HTTPException(404, "not found")
+    path = watch.watch_sheets_dir(request.app.state.settings, wid) / name
+    if not path.is_file():
+        raise HTTPException(404, "not found")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@router.post("/watch/openai/start")
+def watch_openai_start(request: Request):
+    from . import openai_auth
+
+    settings = request.app.state.settings
+    store = openai_auth.OpenAIAuthStore(settings.openai_auth_path)
+    redirect_uri = f"http://localhost:{settings.http_port}/watch/openai/callback"
+    auth_url = store.start_oauth(redirect_uri=redirect_uri, app_name="Aircheck")
+    host = (request.url.hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return RedirectResponse(auth_url, status_code=303)
+    return back(
+        "/watch", "Sign-in started — open the ChatGPT link below and paste the redirect URL."
+    )
+
+
+@router.get("/watch/openai/callback")
+def watch_openai_callback(
+    request: Request,
+    code: str = "",
+    state: str = "",
+    client_id: str = "",
+    error: str = "",
+    error_description: str = "",
+):
+    from . import openai_auth
+
+    if error:
+        return back("/watch", f"ChatGPT sign-in cancelled: {error} {error_description}".strip())
+    store = openai_auth.OpenAIAuthStore(request.app.state.settings.openai_auth_path)
+    try:
+        st = store.complete_oauth(code=code, state=state, client_id=client_id or None)
+    except Exception as e:  # noqa: BLE001
+        return back("/watch", f"ChatGPT sign-in failed: {e}")
+    who = st["email"] or "ChatGPT"
+    return back("/watch", f"Connected {who} ({st['model']}, mode: {st['mode']}).")
+
+
+@router.post("/watch/openai/complete")
+def watch_openai_complete(request: Request, callback_url: str = Form(...)):
+    from . import openai_auth
+
+    store = openai_auth.OpenAIAuthStore(request.app.state.settings.openai_auth_path)
+    try:
+        st = store.complete_oauth_from_url(callback_url)
+    except Exception as e:  # noqa: BLE001
+        return back("/watch", f"ChatGPT sign-in failed: {e}")
+    who = st["email"] or "ChatGPT"
+    return back("/watch", f"Connected {who} ({st['model']}, mode: {st['mode']}).")
+
+
+@router.post("/watch/openai/config")
+def watch_openai_config(
+    request: Request,
+    mode: str = Form("all"),
+    model: str = Form("gpt-5-mini"),
+):
+    from . import openai_auth
+
+    store = openai_auth.OpenAIAuthStore(request.app.state.settings.openai_auth_path)
+    st = store.update_preferences(mode=mode, model=model)
+    return back("/watch", f"Updated ChatGPT vision: {st['model']} ({st['mode']}).")
+
+
+@router.post("/watch/openai/logout")
+def watch_openai_logout(request: Request):
+    from . import openai_auth
+
+    store = openai_auth.OpenAIAuthStore(request.app.state.settings.openai_auth_path)
+    store.logout()
+    return back("/watch", "Signed out of ChatGPT.")

@@ -23,7 +23,7 @@ class Channel:
 CHANNELS: tuple[Channel, ...] = (
     Channel("cufo", "Çufo", frozenset({"CUFO"})),
     Channel("bang-bang", "Bang Bang", frozenset({"BANG BANG"})),
-    Channel("prince-kids", "Prince Kids", frozenset({"PRINCE KIDS"})),
+    Channel("prince-kids", "Prince Kids", frozenset({"PRINCE KIDS", "ART PRINCE KIDS"})),
     Channel("tring-tring", "Tring Tring", frozenset({"TRING TRING"})),
     Channel("tring-kids", "Tring Kids", frozenset({"TRING KIDS"})),
     Channel("family-hd", "Family HD", frozenset({"FAMILY"})),
@@ -50,7 +50,7 @@ def stream_key(name: str) -> tuple[str | None, str, set[str]]:
     """(prefix, bare name, quality words) from e.g. 'GOLD: FAMILY ᴴᴰ' ->
     ('GOLD', 'FAMILY', {'HD'})."""
     plain = fold(name)
-    m = re.match(r"^\s*[\[(|]?\s*([A-Z][A-Z-]{0,9})\s*[\])|:]\s*(.+)$", plain)
+    m = re.match(r"^\s*[\[(|]?\s*([A-Z][A-Z-]{0,9})(?:\s*[\])|:]|\s+-(?=\s))\s*(.+)$", plain)
     prefix, rest = (m.group(1), m.group(2)) if m else (None, plain)
     words = re.sub(r"[^A-Z0-9]+", " ", rest).split()
     tags = set()

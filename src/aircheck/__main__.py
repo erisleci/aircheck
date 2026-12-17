@@ -393,6 +393,155 @@ def autotrim_cmd(settings: Settings, args) -> None:
         print(f"         {'; '.join(p.notes) if p.sure else p.why}")
 
 
+def watch_cmd(settings: Settings, args: argparse.Namespace) -> None:
+    """Manage continuous channel watches, or run a one-shot live movie detection probe."""
+    from . import db, streams, watch
+
+    conn = db.connect(settings.db_path)
+    db.migrate(conn)
+    db.sync_iptv_sources(conn, settings.iptv_sources)
+
+    def get_source(name: str):
+        src = conn.execute("SELECT * FROM iptv_sources WHERE name = ?", (name,)).fetchone()
+        if src is None:
+            raise SystemExit(f"no stream source named {name!r}")
+        return src
+
+    if args.action == "list":
+        rows = conn.execute(
+            """SELECT w.*, s.name AS provider, s.watch_only
+               FROM stream_watches w JOIN iptv_sources s ON s.id = w.source_id
+               ORDER BY w.id"""
+        ).fetchall()
+        if not rows:
+            print("No channel watches configured.")
+            return
+        for w in rows:
+            flags = [w["status"]]
+            if not w["enabled"]:
+                flags.append("paused")
+            if w["watch_only"]:
+                flags.append("reserved")
+            cur = (
+                conn.execute(
+                    "SELECT * FROM watch_airings WHERE id = ?", (w["current_airing_id"],)
+                ).fetchone()
+                if w["current_airing_id"]
+                else None
+            )
+            now_playing = (
+                f" | now: {cur['detected_title']} ({cur['detected_year'] or '?'})"
+                f" [{cur['confidence']}]"
+                if cur
+                else ""
+            )
+            print(
+                f"#{w['id']}  {w['stream_name']} ({w['provider']})  "
+                f"[{', '.join(flags)}]  every {w['probe_interval_s']}s{now_playing}"
+            )
+        return
+
+    if args.action == "search":
+        if not args.provider or not args.query:
+            raise SystemExit('usage: aircheck watch search --provider tuner1 --query "Cinema"')
+        src = get_source(args.provider)
+        hits = streams.search_live_streams(src, args.query, limit=30)
+        print(f"{len(hits)} matching streams on {args.provider}:")
+        for h in hits:
+            grp = f" [{h.group}]" if h.group else ""
+            print(f"  {h.name}{grp}")
+        return
+
+    if args.action == "add":
+        if not args.provider or not args.stream:
+            raise SystemExit('usage: aircheck watch add --provider tuner1 --stream "Kids Cinema"')
+        src = get_source(args.provider)
+        if args.url:
+            stream_name, stream_url = args.stream, args.url
+        else:
+            hits = streams.search_live_streams(src, args.stream, limit=20)
+            exact = [h for h in hits if h.name.casefold() == args.stream.casefold()]
+            pick = exact[0] if exact else (hits[0] if len(hits) == 1 else None)
+            if pick is None:
+                if not hits:
+                    raise SystemExit(f"no stream matching {args.stream!r} on {args.provider}")
+                print("Multiple streams matched; pass the exact --stream name:")
+                for h in hits:
+                    print(f"  {h.name}")
+                raise SystemExit(1)
+            stream_name, stream_url = pick.name, pick.url
+        wid = watch.create_watch(
+            conn,
+            source_id=src["id"],
+            stream_name=stream_name,
+            stream_url=stream_url,
+            reserve_provider=not args.no_reserve,
+            auto_record=not args.no_auto_record,
+            probe_interval_s=args.interval,
+        )
+        print(
+            f"Added watch #{wid}: {stream_name} on {args.provider}"
+            + (" (source reserved: watch_only=1)" if not args.no_reserve else "")
+        )
+        return
+
+    if args.action == "remove":
+        if not args.id:
+            raise SystemExit("usage: aircheck watch remove --id <watch_id> [--unreserve]")
+        row = conn.execute(
+            "SELECT * FROM stream_watches WHERE id = ?", (args.id,)
+        ).fetchone()
+        if row is None:
+            raise SystemExit(f"no watch #{args.id}")
+        with conn:
+            conn.execute("DELETE FROM stream_watches WHERE id = ?", (args.id,))
+            if args.unreserve:
+                conn.execute(
+                    "UPDATE iptv_sources SET watch_only = 0 WHERE id = ?", (row["source_id"],)
+                )
+        print(f"Removed watch #{args.id} ({row['stream_name']}).")
+        return
+
+    if args.action == "probe":
+        if args.id:
+            w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (args.id,)).fetchone()
+            if w is None:
+                raise SystemExit(f"no watch #{args.id}")
+            src = conn.execute(
+                "SELECT * FROM iptv_sources WHERE id = ?", (w["source_id"],)
+            ).fetchone()
+            stream_name, stream_url = w["stream_name"], w["stream_url"]
+        else:
+            if not args.provider or not args.stream:
+                raise SystemExit(
+                    'usage: aircheck watch probe --provider tuner1 --stream "Kids Cinema"'
+                )
+            src = get_source(args.provider)
+            hits = streams.search_live_streams(src, args.stream, limit=20)
+            exact = [h for h in hits if h.name.casefold() == args.stream.casefold()]
+            pick = exact[0] if exact else (hits[0] if len(hits) == 1 else None)
+            if pick is None:
+                raise SystemExit(f"could not uniquely resolve {args.stream!r} on {args.provider}")
+            stream_name, stream_url = pick.name, pick.url
+        print(f"Capturing {args.seconds}s of {stream_name} ({src['name']}) and running Gemini…")
+        res = watch.probe_stream_once(
+            conn, settings, source=src, stream_url=stream_url, seconds=args.seconds
+        )
+        print(f"  kind:       {res.kind}")
+        print(f"  detected:   {res.title!r} ({res.year})")
+        print(f"  confidence: {res.confidence}  credits={res.is_credits}")
+        if res.tmdb_id:
+            print(
+                f"  tmdb:       #{res.tmdb_id} {res.resolved_title!r} ({res.resolved_year})"
+                f"  wanted={res.wanted}"
+                + (f" ({res.wanted_reason})" if res.wanted_reason else "")
+            )
+        print(f"  reasoning:  {res.reasoning}")
+        if res.sheet_path:
+            print(f"  sheet:      {res.sheet_path}")
+        return
+
+
 def main() -> None:
     from .sources import ALL_SITES
 
@@ -464,6 +613,26 @@ def main() -> None:
     at = sub.add_parser("autotrim", help="trim recordings by their channel's idents")
     at.add_argument("action", choices=["plan", "run"], nargs="?", default="plan")
     at.add_argument("--copy", type=int, action="append", help="copy id (default: the queue)")
+    wt = sub.add_parser("watch", help="continuous channel watch and visual movie detection")
+    wt.add_argument(
+        "action", choices=["list", "search", "add", "remove", "probe"], nargs="?", default="list"
+    )
+    wt.add_argument("--id", type=int, help="watch id (for remove/probe)")
+    wt.add_argument("--provider", help="stream source name (e.g. tuner1)")
+    wt.add_argument("--query", help="search term for live streams")
+    wt.add_argument("--stream", help="live stream name (or unique search term)")
+    wt.add_argument("--url", help="explicit stream URL (skips playlist search)")
+    wt.add_argument("--interval", type=int, default=300, help="probe interval in seconds")
+    wt.add_argument("--seconds", type=int, default=20, help="clip length for one-shot probe")
+    wt.add_argument(
+        "--no-reserve", action="store_true", help="do not mark the source watch-only"
+    )
+    wt.add_argument(
+        "--no-auto-record", action="store_true", help="detect movies without auto-recording"
+    )
+    wt.add_argument(
+        "--unreserve", action="store_true", help="clear watch_only on source when removing"
+    )
     args = parser.parse_args()
 
     settings = Settings()
@@ -485,6 +654,8 @@ def main() -> None:
         check_cmd(settings, args)
     elif args.cmd == "autotrim":
         autotrim_cmd(settings, args)
+    elif args.cmd == "watch":
+        watch_cmd(settings, args)
     else:
         serve(settings)
 

@@ -587,6 +587,13 @@ def lost_notes(gaps: list[tuple[int, int]], rec_start: int, start: int, end: int
     return notes
 
 
+def _stream_urls(st) -> list[str]:
+    """The stream on its listed address, then on the source's other addresses."""
+    if "provider_url" not in st.keys():
+        return [st["stream_url"]]
+    return streams.stream_urls(st["stream_url"], st["provider_url"], st["provider_backups"])
+
+
 class Capture:
     """ffmpeg recording one channel into segments, with retry and failover.
 
@@ -654,7 +661,7 @@ class Capture:
         st = self.stream
         self.source_id = st["source_id"]
         try:
-            url = streams.resolve(st["stream_url"])
+            url = streams.resolve_any(_stream_urls(st))
         except Exception as e:  # noqa: BLE001
             self.source_id = None
             self._failed(now, f"{st['name']} ({st['provider']}) won't open: {e}", hard=True)
@@ -880,7 +887,7 @@ class TestRun:
                 self.failures.append(f"{st['name']} ({st['provider']}): no free connection")
                 continue
             try:
-                url = streams.resolve(st["stream_url"])
+                url = streams.resolve_any(_stream_urls(st))
             except Exception as e:  # noqa: BLE001
                 self.failures.append(f"{st['name']} ({st['provider']}): won't open: {e}"[:200])
                 continue
@@ -1042,8 +1049,10 @@ class Recorder(threading.Thread):
     @staticmethod
     def _streams(conn: sqlite3.Connection, channel: str) -> list[sqlite3.Row]:
         return conn.execute(
-            """SELECT cs.*, s.name AS provider FROM channel_streams cs JOIN iptv_sources s
-               ON s.id = cs.source_id AND s.enabled = 1
+            """SELECT cs.*, s.name AS provider, s.m3u_url AS provider_url,
+                      s.backup_urls AS provider_backups
+               FROM channel_streams cs JOIN iptv_sources s
+               ON s.id = cs.source_id AND s.enabled = 1 AND s.watch_only = 0
                WHERE cs.channel = ? ORDER BY s.priority, s.id, cs.priority, cs.id""",
             (channel,),
         ).fetchall()
@@ -1051,7 +1060,8 @@ class Recorder(threading.Thread):
     def _slot_checker(self, conn: sqlite3.Connection) -> Callable[[int, Capture], bool]:
         def has_slot(source_id: int, me: Capture) -> bool:
             row = conn.execute(
-                "SELECT max_connections FROM iptv_sources WHERE id = ? AND enabled = 1",
+                """SELECT max_connections FROM iptv_sources
+                   WHERE id = ? AND enabled = 1 AND watch_only = 0""",
                 (source_id,),
             ).fetchone()
             if row is None:
@@ -1369,69 +1379,7 @@ class Recorder(threading.Thread):
         log.info("recording %s (%s) done: %s", r["id"], p["title"], note)
 
     def _join(self, segs: list[Part], out: Path) -> int:
-        """ffmpeg's concat demuxer evens out the timestamps across a reconnect; plain
-        byte concatenation (MPEG-TS allows it) is the fallback.
-
-        The recording takes the format most of its own segments came in: a provider can
-        hand out a different feed on a reconnect (AAC at 1046x576 one time, MP2 at
-        720x576 the next), so one capture isn't always one format. Fill parts, and whole
-        segments in another format, are re-encoded to it first; one that can't be is
-        left out. Returns how many whole segments had to be re-encoded."""
-        formats: dict[Path, dict | None] = {}
-        for x in segs:
-            if x.path not in formats:
-                formats[x.path] = stream_format(x.path)
-        weight: list[tuple[dict, float]] = []
-        for x in segs:
-            f = formats[x.path]
-            if x.fill or f is None:
-                continue
-            secs = segment_length(x.path) or SEGMENT_S
-            for k, (g, w) in enumerate(weight):
-                if same_format(f, g):
-                    weight[k] = (g, w + secs)
-                    break
-            else:
-                weight.append((f, secs))
-        like = (
-            max(weight, key=lambda gw: gw[1])[0]
-            if weight
-            else (formats[segs[0].path] if segs else None)
-        )
-        parts: list[Path] = []
-        temps: list[Path] = []
-        converted = 0
-        for i, x in enumerate(segs):
-            f = formats[x.path]
-            if not x.fill and (f is None or like is None or same_format(f, like)):
-                parts.append(x.path)
-                continue
-            clip = out.with_name(f".fill-{i}.ts")
-            temps.append(clip)
-            if not x.fill:
-                converted += 1
-            if like and fill_clip(x, like, clip):
-                parts.append(clip)
-        lst = out.with_suffix(".txt")
-        lst.write_text("".join(f"file '{p}'\n" for p in parts), "utf-8")
-        try:
-            subprocess.run(
-                [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                 "-f", "concat", "-safe", "0", "-i", str(lst),
-                 "-map", "0", "-c", "copy", "-f", "mpegts", str(out)],
-                check=True, capture_output=True, timeout=3600,
-            )  # fmt: skip
-        except (subprocess.SubprocessError, OSError) as e:
-            log.warning("concat of %s failed (%s), joining bytes instead", out.name, e)
-            with open(out, "wb") as f:
-                for p in parts:
-                    with open(p, "rb") as src:
-                        shutil.copyfileobj(src, f)
-        finally:
-            lst.unlink(missing_ok=True)
-            for clip in temps:
-                clip.unlink(missing_ok=True)
-        return converted
+        return join_segments(segs, out)
 
     # ---- old segments ---------------------------------------------------------------
 
@@ -1442,7 +1390,7 @@ class Recorder(threading.Thread):
         if not root.is_dir():
             return
         for folder in root.iterdir():
-            if not folder.is_dir():
+            if not folder.is_dir() or folder.name == "watch":
                 continue
             row = conn.execute(
                 """SELECT min(r.rec_start) FROM recordings r JOIN epg_programmes p
@@ -1457,3 +1405,69 @@ class Recorder(threading.Thread):
                         os.unlink(path)
                     except OSError:
                         pass
+
+
+def join_segments(segs: list[Part], out: Path) -> int:
+    """ffmpeg's concat demuxer evens out the timestamps across a reconnect; plain
+    byte concatenation (MPEG-TS allows it) is the fallback.
+
+    The recording takes the format most of its own segments came in: a provider can
+    hand out a different feed on a reconnect (AAC at 1046x576 one time, MP2 at
+    720x576 the next), so one capture isn't always one format. Fill parts, and whole
+    segments in another format, are re-encoded to it first; one that can't be is
+    left out. Returns how many whole segments had to be re-encoded."""
+    formats: dict[Path, dict | None] = {}
+    for x in segs:
+        if x.path not in formats:
+            formats[x.path] = stream_format(x.path)
+    weight: list[tuple[dict, float]] = []
+    for x in segs:
+        f = formats[x.path]
+        if x.fill or f is None:
+            continue
+        secs = segment_length(x.path) or SEGMENT_S
+        for k, (g, w) in enumerate(weight):
+            if same_format(f, g):
+                weight[k] = (g, w + secs)
+                break
+        else:
+            weight.append((f, secs))
+    like = (
+        max(weight, key=lambda gw: gw[1])[0]
+        if weight
+        else (formats[segs[0].path] if segs else None)
+    )
+    parts: list[Path] = []
+    temps: list[Path] = []
+    converted = 0
+    for i, x in enumerate(segs):
+        f = formats[x.path]
+        if not x.fill and (f is None or like is None or same_format(f, like)):
+            parts.append(x.path)
+            continue
+        clip = out.with_name(f".fill-{i}.ts")
+        temps.append(clip)
+        if not x.fill:
+            converted += 1
+        if like and fill_clip(x, like, clip):
+            parts.append(clip)
+    lst = out.with_suffix(".txt")
+    lst.write_text("".join(f"file '{p}'\n" for p in parts), "utf-8")
+    try:
+        subprocess.run(
+            [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "concat", "-safe", "0", "-i", str(lst),
+             "-map", "0", "-c", "copy", "-f", "mpegts", str(out)],
+            check=True, capture_output=True, timeout=3600,
+        )  # fmt: skip
+    except (subprocess.SubprocessError, OSError) as e:
+        log.warning("concat of %s failed (%s), joining bytes instead", out.name, e)
+        with open(out, "wb") as f:
+            for p in parts:
+                with open(p, "rb") as src:
+                    shutil.copyfileobj(src, f)
+    finally:
+        lst.unlink(missing_ok=True)
+        for clip in temps:
+            clip.unlink(missing_ok=True)
+    return converted

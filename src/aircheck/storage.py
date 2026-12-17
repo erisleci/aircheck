@@ -9,7 +9,7 @@ from pathlib import Path
 from .config import Settings
 
 MEDIA_DIRS = ("movies", "shows", "unsorted", "trash")
-SCRATCH_DIRS = ("downloads", "recordings", "captures", "tests", "inbox")
+SCRATCH_DIRS = ("downloads", "recordings", "captures", "watch", "tests", "inbox")
 
 
 class MediaUnavailable(RuntimeError):

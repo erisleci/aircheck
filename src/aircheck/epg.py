@@ -310,9 +310,7 @@ def refresh(
             for ch in CHANNELS:
                 out[ch.key] = -1
     # Film or series, from TMDB (kinds.py), before films are matched and scheduled.
-    kinds.backfill(conn)
-    if matcher is not None and kinds.decide(conn, matcher.tmdb, now):
-        kinds.apply(conn)
+    kinds.refresh(conn, matcher.tmdb if matcher is not None else None, now)
     skip_series(conn)
     if matcher is not None:
         n = match_films(conn, matcher, now - 6 * 3600)
@@ -410,7 +408,8 @@ def window(settings: Settings, start: int, end: int, kind: str = "movie") -> tup
 
 def connections(conn: sqlite3.Connection) -> int:
     r = conn.execute(
-        "SELECT coalesce(sum(max_connections), 0) FROM iptv_sources WHERE enabled = 1"
+        """SELECT coalesce(sum(max_connections), 0) FROM iptv_sources
+           WHERE enabled = 1 AND watch_only = 0"""
     ).fetchone()
     return int(r[0])
 

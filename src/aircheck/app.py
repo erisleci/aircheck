@@ -15,6 +15,7 @@ from .inbox import InboxWatcher
 from .jobs import Worker
 from .recorder import Recorder
 from .tmdb import client_from_settings
+from .watch import Watcher
 
 log = logging.getLogger("aircheck")
 
@@ -49,10 +50,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not jobs.pending(conn, "rename", "repeat", True):
                 jobs.enqueue(conn, "rename", {"repeat": True})
             app.state.recorder = Recorder(settings, connect)
+            app.state.watcher = Watcher(settings, connect)
             threads = [
                 Worker(connect, services.job_handlers(settings)),
                 InboxWatcher(settings, connect),
                 app.state.recorder,
+                app.state.watcher,
             ]
             for t in threads:
                 t.start()
@@ -66,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="Aircheck", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.recorder = None
+    app.state.watcher = None
     app.state.tmdb = client_from_settings(settings)
     app.state.refresh = lambda: jellyfin.refresh_library(settings)
     app.include_router(web.router)
@@ -106,6 +110,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         checks["config"] = {
             "tmdb": settings.tmdb_api_key is not None,
+            "gemini": settings.gemini_api_key is not None,
             "telegram": settings.telegram_bot_token is not None,
             "iptv_sources": len(settings.iptv_sources),
             "backup_enabled": settings.backup_enabled,

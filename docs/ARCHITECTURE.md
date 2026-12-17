@@ -69,14 +69,16 @@ The `[tmdbid-N]` tag lets Jellyfin match folders without guessing. Files named `
 
 ## Data model
 
-Everything lives in one SQLite database at `catalog.db` in WAL mode, managed by 19 numbered SQL migrations:
+Everything lives in one SQLite database at `catalog.db` in WAL mode, managed by 23 numbered SQL migrations:
 
 - `titles` stores movies, shows, and episodes with `tmdb_id`, localized titles, `year`, and `animated`.
 - `aliases` maps normalized alternative titles to a `titles` row along with provenance. Matching checks this table first so you only confirm a title once.
 - `copies` holds one row per file on disk, including `title_id`, `dub_label`, `audio_lang`, resolution, duration, size, `health`, `health_notes`, `needs_trim`, and `needs_episode`.
 - `epg_programmes` and `epg_matches` keep permanent airing history across all configured channels.
-- `programme_kinds` caches film versus series classification per guide title from TMDB, with manual overrides that never get overwritten.
+- `programme_kinds` caches film versus series classification per guide title from TMDB, with manual overrides that never get overwritten. A close call is marked `unsure`; an animated one from before the cutoff is sent once on Telegram and listed under "Film or series?" on the Guide page until decided by hand. When a film and a series share a name (a 1999 film and a 2003 cartoon), an airing that cannot be the decided title (a short slot of a film from another year, or a long slot older than the series) gets its own key, the name plus the guide year.
+- `iptv_sources` holds the stream sources (an M3U playlist URL or local path, connections, priority) with optional `backup_urls`: other addresses of the same server. The playlist is read from the main address first, then from the same path on each backup, and the recorder opens a stream the same way (also trying the main address for a stream listed from a backup). A stream on some other host has no alternates.
 - `recordings` and `recording_tests` track scheduled, active, and completed captures plus pre-recording 20-second channel probes.
+- `stream_watches`, `watch_airings`, and `watch_probes` track continuous EPG-less channel watches, visually detected airings, and individual vision-model probes.
 - `trim_edges` and `auto_trims` store learned ident audio and video signatures from manual trims plus an audit log of automatic trims, including `untrimmed_path` for one-click undo.
 - `copy_checks` and `copy_backups` record post-trim faults such as replays, audio holes, and audio-video sync drift, along with kept reruns eligible for lossless replacement.
 - `jobs` acts as a persistent SQLite job queue with `type`, `payload`, `status`, `attempts`, `run_after`, `progress`, and `last_error` so work survives restarts and crashes.
@@ -135,3 +137,13 @@ Each copy page also has a manual "Delete this copy" action behind a confirmation
 ## Backups and recovery
 
 Nightly encrypted `restic` snapshots back up `/srv/media/movies`, `/srv/media/unsorted`, `/srv/media/shows`, an online SQLite `.backup` of `catalog.db`, and Jellyfin config. Retention keeps 7 daily, 4 weekly, and 12 monthly snapshots. A monthly automated job restores one random film and the database into a temporary directory, verifies them, and sends a Telegram status report.
+
+## Continuous channel watch
+
+Channels without an XMLTV guide can be watched continuously on a dedicated stream source (`watch.py`):
+
+- **Source reservation**: `iptv_sources.watch_only = 1` keeps a dedicated source out of scheduled EPG recordings (`epg.connections`, `recorder.Recorder`) and routine channel syncing.
+- **Rolling capture**: `Watcher` runs `recorder.Capture` per enabled `stream_watches` row into 60 s `.ts` segments under `scratch/watch/<id>/segments/`, pruning old segments beyond `keep_hours` while keeping any active airing intact.
+- **Visual detection**: up to 6 diverse frames from the latest completed segments are tiled into a compact 3×2 JPEG contact sheet and classified by Gemini Vision (`MEDIA_RESOLUTION_MEDIUM`; `GEMINI_API_KEY`, `GEMINI_MODEL`, default `gemini-3.1-flash-lite`) or OpenAI's Responses API (`openai_auth.py` via **Sign in with ChatGPT** OAuth PKCE or `OPENAI_API_KEY`) into structured JSON, then resolved via `matcher.py` and `wanted.py`. Wanted, uncertain, bouncing, or switch-challenging movie probes are blindly re-verified with a stronger secondary fallback chain (`GEMINI_VERIFY_MODEL`, or ChatGPT in `verifier` mode), combining opening title-card segments when available.
+- **Adaptive probing, hysteresis & export**: probes run at the base interval (default 5 min) while scanning or confirming, cruise at 20 min inside a confirmed wanted film (tightening back to 5 min after 75 min) or 25 min inside an unwanted/mid-stream film, and drop to 3 min when confirming a possible switch. Commercial breaks up to 15 min and single-probe misreads do not split a film. On a confirmed transition, boundary segments are refined in parallel with `blackdetect`; wanted films running at least 45 min (not joined mid-stream) are joined with ±3 min padding and queued for ingest.
+- Managed via the `/watch` web page and `aircheck watch list|search|add|remove|probe`.

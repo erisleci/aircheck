@@ -73,6 +73,12 @@ def job_handlers(settings: Settings):
                     shows.track(conn, settings, ing.matcher.tmdb)
                 except Exception:  # noqa: BLE001
                     log.exception("shows: tracking failed")
+                try:
+                    from . import kinds
+
+                    kinds.notify(conn, settings)
+                except Exception:  # noqa: BLE001
+                    log.exception("kinds: notifying failed")
             finally:
                 if payload.get("repeat", True) and not jobs.pending(conn, "epg", "repeat", True):
                     jobs.enqueue(

@@ -7,10 +7,52 @@
 #   ./aircheckctl status    containers, app health, jobs, disk
 #   ./aircheckctl logs      follow the app's log (Ctrl+C to stop following)
 #   ./aircheckctl update    pull the latest Jellyfin image and code, rebuild, restart
+# Pass --force to start/stop/restart/update while a recording or wanted watch airing is active.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
 compose() { docker compose "$@"; }
+
+guard_busy() {
+  if [[ "${2:-}" == "--force" ]]; then return 0; fi
+  if ! compose ps --status running --services 2>/dev/null | grep -qx aircheck; then return 0; fi
+  local db="${APPDATA_ROOT:-/srv/appdata}/aircheck/catalog.db"
+  [[ -f "$db" ]] || return 0
+  python3 - "$db" <<'EOF'
+import sqlite3, sys
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+conn.row_factory = sqlite3.Row
+busy = []
+try:
+    for r in conn.execute(
+        """SELECT p.title, p.channel FROM recordings r
+           JOIN epg_programmes p ON p.id = r.programme_id
+           WHERE r.status = 'recording'"""
+    ):
+        busy.append(f"recording: {r['title']} ({r['channel']})")
+except sqlite3.OperationalError:
+    pass
+try:
+    for r in conn.execute(
+        """SELECT a.detected_title, a.detected_year, w.stream_name
+           FROM watch_airings a JOIN stream_watches w ON w.id = a.watch_id
+           WHERE a.status = 'watching' AND a.joined_mid = 0
+             AND (a.wanted = 1 OR a.wanted IS NULL)
+             AND w.enabled = 1 AND w.auto_record = 1"""
+    ):
+        yr = f" ({r['detected_year']})" if r["detected_year"] else ""
+        busy.append(f"watch: {r['detected_title'] or 'Unknown'}{yr} on {r['stream_name']}")
+except sqlite3.OperationalError:
+    pass
+conn.close()
+if busy:
+    print("Refusing to interrupt active capture(s):", file=sys.stderr)
+    for item in busy:
+        print(f"  - {item}", file=sys.stderr)
+    print("Wait until finished, or pass --force to override.", file=sys.stderr)
+    sys.exit(2)
+EOF
+}
 
 wait_healthy() {
   for _ in $(seq 1 30); do
@@ -39,11 +81,11 @@ EOF
 }
 
 case "${1:-status}" in
-  start)   compose up -d --build && wait_healthy && status ;;
-  stop)    compose stop ;;
-  restart) compose restart && wait_healthy && status ;;
+  start)   guard_busy "$@" && compose up -d --build && wait_healthy && status ;;
+  stop)    guard_busy "$@" && compose stop ;;
+  restart) guard_busy "$@" && compose restart && wait_healthy && status ;;
   status)  status ;;
   logs)    compose logs -f --tail 100 aircheck ;;
-  update)  git pull --ff-only && compose pull jellyfin && compose up -d --build && wait_healthy && status ;;
-  *)       sed -n '2,9p' "$0"; exit 1 ;;
+  update)  guard_busy "$@" && git pull --ff-only && compose pull jellyfin && compose up -d --build && wait_healthy && status ;;
+  *)       sed -n '2,10p' "$0"; exit 1 ;;
 esac

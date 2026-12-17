@@ -5,7 +5,7 @@
 .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px 12px; padding: 14px; }
 .form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .form label.wide { grid-column: 1 / -1; }
-.form input, .form select { font: inherit; font-size: 14px; padding: 6px 10px; border-radius: 6px;
+.form input, .form select, .form textarea { font: inherit; font-size: 14px; padding: 6px 10px; border-radius: 6px;
   border: 1px solid var(--line); background: var(--panel); color: var(--ink); min-width: 0; }
 .form .go { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; }
 .form .check { flex-direction: row; align-items: center; gap: 8px; color: var(--ink); }
@@ -37,10 +37,12 @@ table.chan th { color: var(--muted); font-weight: 500; border-top: 0; font-size:
       <div><span class="title">{{ s.name }}</span>
         <span class="pill">M3U</span>
         <span class="pill">priority {{ s.priority }}</span>
-        <span class="pill">{{ s.max_connections }} connection{{ 's' if s.max_connections != 1 }}{% if i.in_use %}, {{ i.in_use }} recording{% endif %}</span>
+        <span class="pill">{{ s.max_connections }} connection{{ 's' if s.max_connections != 1 }}{% if i.in_use %}, {{ i.in_use }} recording{% endif %}{% if i.watching %}, {{ i.watching }} watching{% endif %}</span>
+        {% if s.watch_only %}<span class="pill on">watch only</span>{% endif %}
         {% if not s.enabled %}<span class="pill">off</span>{% endif %}
       </div>
       <div class="small muted" style="overflow-wrap:anywhere">{{ i.link }}</div>
+      {% if i.backups %}<div class="small muted" style="overflow-wrap:anywhere">backup addresses: {{ i.backups|join(', ') }}</div>{% endif %}
       {% if s.checked_at %}
       <div class="small {{ 'res-ok' if s.check_ok else 'res-bad' }}" style="margin-top:4px">
         {{ '✓' if s.check_ok else '✗' }} {{ s.check_note }} <span class="muted">· tested {{ when(s.checked_at) }}</span></div>
@@ -52,7 +54,10 @@ table.chan th { color: var(--muted); font-weight: 500; border-top: 0; font-size:
           <label>Connections <input type="number" name="max_connections" min="1" max="20" value="{{ s.max_connections }}"></label>
           <label>Priority (1 is tried first) <input type="number" name="priority" min="1" max="99" value="{{ s.priority }}"></label>
           <label class="check"><input type="checkbox" name="enabled" value="1" {{ 'checked' if s.enabled }}> Use this source</label>
+          <label class="check"><input type="checkbox" name="watch_only" value="1" {{ 'checked' if s.watch_only }}> Watch only (skip for scheduled recordings)</label>
           <label class="wide">New M3U playlist URL or path <input type="text" name="url" placeholder="leave empty to keep the current one"></label>
+          <label class="wide">Backup addresses (one per line; tried in turn when the main one doesn't answer)
+            <textarea name="backups" rows="2" placeholder="http://backup-host:8080">{{ i.backups|join('\n') }}</textarea></label>
           <div class="go"><button class="primary">Save</button></div>
         </form>
         <form class="inline" method="post" action="/sources/{{ s.id }}/delete" onsubmit="return confirm('Remove {{ s.name }} and its streams?')" style="display:block;margin-top:8px">
@@ -76,6 +81,8 @@ table.chan th { color: var(--muted); font-weight: 500; border-top: 0; font-size:
   <label>Connections <input type="number" name="max_connections" min="1" max="20" value="1"></label>
   <label>Priority (empty: last) <input type="number" name="priority" min="1" max="99"></label>
   <label class="wide">M3U playlist URL or local path <input type="text" name="playlist" placeholder="http://tuner.local/lineup.m3u" required></label>
+  <label class="wide">Backup addresses (optional, one per line: other domains of the same server, tried in turn when the main one doesn't answer)
+    <textarea name="backups" rows="2" placeholder="http://backup-host:8080"></textarea></label>
   <div class="go"><button class="primary">Add and test</button>
     <span class="small muted">Reads the playlist, matches configured channels, and probes one stream with ffprobe.</span></div>
 </form>
@@ -83,10 +90,10 @@ table.chan th { color: var(--muted); font-weight: 500; border-top: 0; font-size:
 <h2>Where each channel comes from</h2>
 <div class="card scroll">
 <table class="chan">
-  <tr><th>Channel</th>{% for i in items if i.s.enabled %}<th>{{ i.s.name }}</th>{% endfor %}</tr>
+  <tr><th>Channel</th>{% for i in items if i.s.enabled and not i.s.watch_only %}<th>{{ i.s.name }}</th>{% endfor %}</tr>
   {% for c in channels %}
   <tr><td><b>{{ c.name }}</b></td>
-    {% for i in items if i.s.enabled %}{% set n = counts_.get((i.s.id, c.key), 0) %}
+    {% for i in items if i.s.enabled and not i.s.watch_only %}{% set n = counts_.get((i.s.id, c.key), 0) %}
     <td class="small">{% if n %}{{ names[(i.s.id, c.key)]|join(', ') }}{% else %}<span class="h-bad">none</span>{% endif %}</td>
     {% endfor %}</tr>
   {% endfor %}

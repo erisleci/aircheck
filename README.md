@@ -14,6 +14,7 @@ It runs as one Python process backed by SQLite, FastAPI, Jinja2, FFmpeg, Chromap
 - **Learned auto-trim with A/V sync guard** — learns channel idents and show intros from manual trims using timeline Chromaprint + 32x18 greyscale video frames, refusing to cut if audio and video drift by more than 1 second.
 - **Post-trim verification & lossless rerun swaps** — detects buffer replays and audio packet holes after trimming and swaps damaged stretches from clean reruns automatically.
 - **Unnumbered episode deduplication & spoken-language checks** — fingerprints unnumbered TV airings to drop repeats by audio and uses CPU `faster-whisper` (int8) to verify spoken language when broadcasts mix dubbed and subtitled audio.
+- **Continuous EPG-less channel watch** — captures guide-less channels into a rolling segment buffer, builds 3x2 frame contact sheets for Gemini or OpenAI/ChatGPT vision identification with blind secondary verification, and exports completed wanted films automatically.
 - **Crash-safe single-node operations** — one SQLite WAL database for catalog and persistent job queue, storage mount-marker guards (`/health` returns HTTP `503` if a disk disappears), lossless MKV remuxing, and encrypted `restic` backups.
 
 ## Architecture
@@ -131,7 +132,7 @@ Cross-language alignment locked within 0.1 seconds across every 8-minute block, 
 | Layer | Choice |
 |---|---|
 | Runtime & web | Python 3.12+, FastAPI, Uvicorn, server-rendered Jinja2 HTML |
-| State & job queue | SQLite (WAL mode, 19 SQL migrations) |
+| State & job queue | SQLite (WAL mode, 23 SQL migrations) |
 | Media & signal processing | FFmpeg / ffprobe, Chromaprint, PyAV, `faster-whisper` (int8 CPU) |
 | Metadata & matching | TMDB API, `rapidfuzz`, Jellyfin `.nfo` sidecars |
 | Operations | Docker Compose, `mergerfs`, `restic`, optional Telegram notifications |
@@ -159,6 +160,7 @@ Key web UI pages and endpoints:
 
 - `/` — library catalog and copy inspection (`/copies/{id}`)
 - `/guide` & `/aired` — XMLTV schedule, active recordings, test clips, and airing history
+- `/watch` — continuous EPG-less channel watches, vision probe history, and OpenAI/ChatGPT OAuth connection
 - `/trim` & `/trim/{id}` — manual frame-strip trim editor and automatic trim queue with undo
 - `/shows` & `/episodes` — followed series and unnumbered episode identification
 - `/sources`, `/jobs`, `/downloads`, `/review` — M3U stream sources, background job queue, and manual match review
@@ -172,6 +174,7 @@ uv run aircheck match --sq "Mbreti Luan" --year 1994
 uv run aircheck epg refresh                 # read the XMLTV guide and schedule recordings
 uv run aircheck autotrim plan               # preview automatic ident-based cuts
 uv run aircheck check --all --swap          # scan trimmed recordings for replays and holes
+uv run aircheck watch list                  # list continuous EPG-less channel watches
 ```
 
 To run Aircheck with Jellyfin in Docker:

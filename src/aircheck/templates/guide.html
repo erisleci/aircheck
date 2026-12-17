@@ -107,6 +107,36 @@
 {% endfor %}
 </div>
 
+{% if unsure %}
+<h2 id="unsure">Film or series?</h2>
+<p class="sub">TMDB fits these about as well either way, so the app went with a guess. Say which it is; it counts for every airing.</p>
+<div class="card list">
+{% for u in unsure %}
+  <div class="row">
+    <div class="when small num">{{ when(u.next_start) }}<br><span class="chan">{{ channel_names.get(u.channel, u.channel) }}</span></div>
+    <div class="grow">
+      <div class="title">{{ u.title }}{% if u.original|lower != u.title|lower %} <span class="en">· {{ u.original }}</span>{% endif %}{% if u.year %} <span class="muted">({{ u.year }})</span>{% endif %}</div>
+      <div class="small muted names">
+        <span>Guessed {{ 'a film' if u.kind == 'movie' else 'a series' }}: {{ u.reason }}</span>
+        <span>{{ u.minutes|sort|join('/') }} min</span>
+        {% if u.movie %}<a href="https://www.themoviedb.org/movie/{{ u.movie[0] }}" target="_blank" rel="noopener">TMDB film: {{ u.movie[1] }}{% if u.movie[2] %} {{ u.movie[2] }}{% endif %} ↗</a>{% endif %}
+        {% if u.tv %}<a href="https://www.themoviedb.org/tv/{{ u.tv[0] }}" target="_blank" rel="noopener">TMDB show: {{ u.tv[1] }}{% if u.tv[2] %} {{ u.tv[2] }}{% endif %} ↗</a>{% endif %}
+      </div>
+    </div>
+    <div class="actions">
+      {% for k, label in (('movie', 'Film'), ('series', 'Series')) %}
+      <form class="inline" method="post" action="/guide/unsure">
+        <input type="hidden" name="back_to" value="{{ here }}">
+        <input type="hidden" name="key" value="{{ u.key }}">
+        <input type="hidden" name="kind" value="{{ k }}">
+        <button class="{{ 'primary' if k == u.kind }}" title="{{ 'Keep the guess' if k == u.kind else 'Change it' }}">{{ label }}</button></form>
+      {% endfor %}
+    </div>
+  </div>
+{% endfor %}
+</div>
+{% endif %}
+
 <h2>Schedule</h2>
 <div class="filters">
   {% for i, label in days %}<a class="{{ 'on' if i == day }}" href="?day={{ i }}{% if ch %}&ch={{ ch }}{% endif %}{% if all %}&all=1{% endif %}">{{ label }}</a>{% endfor %}

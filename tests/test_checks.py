@@ -110,6 +110,15 @@ def test_a_replay_counts_as_long_as_its_jump(episode, tmp_path):
     assert lu.missing_in_other_s < checks.SWAP_MAX_LOSS_S, lu
 
 
+def test_the_next_episodes_opening_doesnt_hide_the_copy():
+    # The repeat also holds the opening titles of the next episode, the same sound as
+    # the copy's first 68 s; the copy itself sits 244 s in, with a jump at 900 s.
+    p = checks.PER_S
+    runs = [(0, 15 * p, 244 * p), (0, 68 * p, 1570 * p), (0, 867 * p, 244 * p),
+            (912 * p, 1311 * p, 258 * p)]  # fmt: skip
+    assert checks._chain(runs) == [(0, 867 * p, 244 * p), (912 * p, 1311 * p, 258 * p)]
+
+
 def test_a_copy_without_faults_keeps_its_file(episode, conn, tmp_path):
     good = cut_together(episode, tmp_path / "good.mkv", [(0, 90)])
     with conn:

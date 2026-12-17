@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     )
 
     tmdb_api_key: SecretStr | None = None
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = "gemini-3.1-flash-lite"
+    gemini_verify_model: str = (
+        "gemini-3.6-flash,gemini-3.5-flash,gemini-3-flash-preview,gemini-flash-latest"
+    )
+    openai_api_key: SecretStr | None = None
+    openai_model: str = "gpt-5-mini"
 
     telegram_bot_token: SecretStr | None = None
     telegram_chat_id: str | None = None
@@ -107,6 +114,10 @@ class Settings(BaseSettings):
         return self.appdata_root / "aircheck" / "catalog.db"
 
     @property
+    def openai_auth_path(self) -> Path:
+        return self.db_path.parent / "openai-auth.json"
+
+    @property
     def models_dir(self) -> Path:
         return self.appdata_root / "aircheck" / "models"
 
@@ -133,6 +144,10 @@ class Settings(BaseSettings):
     @property
     def captures_dir(self) -> Path:
         return self.scratch_root / "captures"
+
+    @property
+    def watch_dir(self) -> Path:
+        return self.scratch_root / "watch"
 
     @cached_property
     def stream_sources(self) -> list[StreamSource]:

@@ -461,6 +461,99 @@ def test_sources_page_add_edit_delete(settings, monkeypatch):
         conn.close()
 
 
+def test_sources_page_keeps_backup_addresses(settings, monkeypatch):
+    from aircheck import streams
+
+    monkeypatch.setattr(
+        streams, "test", lambda src, client=None, play=True: streams.TestResult(ok=True)
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        conn = db.connect(settings.db_path)
+        r = client.post(
+            "/sources",
+            data={"name": "b", "playlist": "http://tuner.local/lineup.m3u",
+                  "backups": "mirror.example:8080/\nhttps://Two.example"},
+        )  # fmt: skip
+        assert "Added" in r.text
+        src = conn.execute("SELECT * FROM iptv_sources WHERE name = 'b'").fetchone()
+        assert src["backup_urls"] == "http://mirror.example:8080\nhttps://two.example"
+        assert "backup addresses: http://mirror.example:8080, https://two.example" in r.text
+        r = client.post(
+            f"/sources/{src['id']}/edit",
+            data={"name": "b", "priority": "1", "enabled": "1", "backups": "ftp://no"},
+        )
+        assert "Not saved" in r.text
+        client.post(
+            f"/sources/{src['id']}/edit",
+            data={"name": "b", "priority": "1", "enabled": "1", "backups": ""},
+        )
+        src = conn.execute("SELECT * FROM iptv_sources WHERE name = 'b'").fetchone()
+        assert src["backup_urls"] == ""
+        conn.close()
+
+
+def test_backup_addresses_parse_and_swap_in():
+    from aircheck import streams
+
+    assert streams.parse_backups(" a.example:81 , http://b.example/x\n\nA.example:81") == [
+        "http://a.example:81", "http://b.example",
+    ]  # fmt: skip
+    with pytest.raises(ValueError):
+        streams.parse_backups("ftp://c.example")
+    url = "http://main:80/live/1.ts?x=1"
+    assert streams.alternates(url, "b1\nhttps://b2:8443") == [
+        url, "http://b1/live/1.ts?x=1", "https://b2:8443/live/1.ts?x=1",
+    ]  # fmt: skip
+    assert streams.alternates("/srv/lineup.m3u", "b1") == ["/srv/lineup.m3u"]
+    # a stream listed from a backup goes back to the main address too
+    main = "http://main:80/lineup.m3u"
+    assert streams.stream_urls("http://b1/live/1.ts", main, "b1") == [
+        "http://b1/live/1.ts", "http://main:80/live/1.ts",
+    ]  # fmt: skip
+    # a stream on some other host has no alternates
+    assert streams.stream_urls("http://cdn/x.ts", main, "b1") == ["http://cdn/x.ts"]
+
+
+def test_playlist_is_read_from_a_backup_address():
+    """The main address refuses (HTTP 503): the playlist comes from the backup."""
+    import httpx
+
+    from aircheck import streams
+
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.host)
+        if req.url.host == "main":
+            return httpx.Response(503)
+        body = '#EXTM3U\n#EXTINF:-1 group-title="AL| KIDS",AL: ÇUFO\nhttp://backup:8080/live/7.ts\n'
+        return httpx.Response(200, text=body)
+
+    src = {"name": "p", "m3u_url": "http://main/lineup.m3u", "backup_urls": "http://backup:8080"}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        found = streams.find_streams(src, client)
+    assert [s[2] for s in found] == ["http://backup:8080/live/7.ts"]
+    assert seen == ["main", "backup"]
+
+
+def test_recording_opens_the_stream_on_a_backup_address(monkeypatch):
+    from aircheck import recorder, streams
+
+    def resolve(url, client=None):
+        if "//main" in url:
+            raise OSError("connection refused")
+        return url + "?token=1"
+
+    monkeypatch.setattr(streams, "resolve", resolve)
+    st = {"stream_url": "http://main/live/1.ts", "provider_url": "http://main/lineup.m3u",
+          "provider_backups": "http://b2"}  # fmt: skip
+    assert streams.resolve_any(recorder._stream_urls(st)) == "http://b2/live/1.ts?token=1"
+    st["provider_backups"] = ""
+    with pytest.raises(OSError):
+        streams.resolve_any(recorder._stream_urls(st))
+
+
 def test_parse_xmltv_plain_and_gzipped():
     import gzip
 

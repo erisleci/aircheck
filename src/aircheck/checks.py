@@ -240,17 +240,33 @@ class Lineup:
 def _chain(runs: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
     """The copy's shared stretches (start, end, offset into the other airing), merged
     where they are one stretch, and in the other airing's order: a stretch that goes
-    back in it is the copy playing something twice (a replay), and is left out."""
+    back in it is the copy playing something twice (a replay), and is left out.
+    A stretch mostly inside a longer one at another offset is the same sound heard
+    elsewhere in the other airing (a show's opening titles, at the start of the next
+    episode), and is left out too."""
     runs = sorted(r for r in runs if r[1] - r[0] >= 5 * PER_S)
     merged: list[list[int]] = []
     for s, e, off in runs:
-        m = merged[-1] if merged else None
-        if m and abs(off - m[2]) <= 0.6 * PER_S and s <= m[1] + PER_S:
+        m = next(
+            (m for m in reversed(merged) if abs(off - m[2]) <= 0.6 * PER_S and s <= m[1] + PER_S),
+            None,
+        )
+        if m:
             if e - s > m[1] - m[0]:
                 m[2] = off
             m[1] = max(m[1], e)
         else:
             merged.append([s, e, off])
+
+    def shadowed(r: list[int]) -> bool:
+        return any(
+            o is not r
+            and o[1] - o[0] > r[1] - r[0]
+            and min(o[1], r[1]) - max(o[0], r[0]) >= 0.5 * (r[1] - r[0])
+            for o in merged
+        )
+
+    merged = sorted((m for m in merged if not shadowed(m)), key=lambda m: (m[0], m[1]))
     chain: list[tuple[int, int, int]] = []
     lag = REPLAY_LAG_S[0] * PER_S
     for s, e, off in merged:
