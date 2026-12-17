@@ -130,7 +130,7 @@ Each copy page also has a manual "Delete this copy" action behind a confirmation
 
 `series.py` handles TV guide listings that omit episode numbers. Unnumbered airings are fingerprinted and compared against earlier captures of the same show, requiring matching stretches of at least 20 seconds so shared theme songs do not count. Matches covering at least 70% of the slot drop automatically.
 
-`langcheck.py` verifies spoken language when `--check-lang` or the sidecar flag is set. `faster-whisper` runs the `small` model in int8 on CPU across up to 5 clips of 30 seconds spread through the file. It skips damaged audio packets, verifies each seek landed, discards clips with under 10 seconds of speech, and weights language probabilities by speech duration so untranslated songs cannot outvote dialogue.
+`langcheck.py` verifies spoken language when `--check-lang` or the sidecar flag is set. `faster-whisper` runs the `small` model in int8 on CPU across up to 5 clips of 30 seconds spread through the file. It skips damaged audio packets, verifies each seek landed, discards clips with under 10 seconds of speech, and weights language probabilities by speech duration so untranslated songs cannot outvote dialogue. Confirmed other-language files are discarded so the title stays wanted; uncertain results are filed as `suspect` for manual review.
 
 ## Backups and recovery
 

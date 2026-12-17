@@ -1,8 +1,20 @@
 # Aircheck
 
-Aircheck records live TV broadcasts, repairs broken captures, and files films and episodes into a Jellyfin library. I built it to archive pre-2013 Albanian-dubbed animated films and series on a single home server.
+[![CI](https://github.com/erisleci/aircheck/actions/workflows/ci.yml/badge.svg)](https://github.com/erisleci/aircheck/actions/workflows/ci.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+Self-healing broadcast archival pipeline that records live TV, repairs broken captures, and files films and episodes into a Jellyfin library. I built it to archive pre-2013 Albanian-dubbed animated films and series on a single home server.
 
 It runs as one Python process backed by SQLite, FastAPI, Jinja2, FFmpeg, Chromaprint, and faster-whisper. It reads a standard XMLTV guide and M3U playlists, watches a local inbox for existing files, and gives Jellyfin read-only access to the media disk.
+
+## Key capabilities
+
+- **Channel-level DVR with audio-aligned gap fill** — captures active channels into 1-minute `.ts` segments, drops silent/black placeholder feeds, and patches dropouts or buffer replays from a backup stream aligned by audio fingerprints.
+- **Learned auto-trim with A/V sync guard** — learns channel idents and show intros from manual trims using timeline Chromaprint + 32x18 greyscale video frames, refusing to cut if audio and video drift by more than 1 second.
+- **Post-trim verification & lossless rerun swaps** — detects buffer replays and audio packet holes after trimming and swaps damaged stretches from clean reruns automatically.
+- **Unnumbered episode deduplication & spoken-language checks** — fingerprints unnumbered TV airings to drop repeats by audio and uses CPU `faster-whisper` (int8) to verify spoken language when broadcasts mix dubbed and subtitled audio.
+- **Crash-safe single-node operations** — one SQLite WAL database for catalog and persistent job queue, storage mount-marker guards (`/health` returns HTTP `503` if a disk disappears), lossless MKV remuxing, and encrypted `restic` backups.
 
 ## Architecture
 
@@ -114,16 +126,43 @@ I tested whether uncredited Albanian voice actors could be identified from audio
 
 Cross-language alignment locked within 0.1 seconds across every 8-minute block, including a PAL-sped-up film with a 206-second alternate intro. Off-the-shelf speaker models scored near chance on 1 to 2 seconds of stylized cartoon speech, even after removing music with Demucs. I left the prototype in `experiments/` with its leave-one-out numbers and paused work on it instead of shipping unreliable cast guesses.
 
+## Tech stack
+
+| Layer | Choice |
+|---|---|
+| Runtime & web | Python 3.12+, FastAPI, Uvicorn, server-rendered Jinja2 HTML |
+| State & job queue | SQLite (WAL mode, 19 SQL migrations) |
+| Media & signal processing | FFmpeg / ffprobe, Chromaprint, PyAV, `faster-whisper` (int8 CPU) |
+| Metadata & matching | TMDB API, `rapidfuzz`, Jellyfin `.nfo` sidecars |
+| Operations | Docker Compose, `mergerfs`, `restic`, optional Telegram notifications |
+
 ## Running locally
+
+### Prerequisites
+
+- Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
+- `ffmpeg` / `ffprobe` compiled with `chromaprint` muxer support (included in Debian/Ubuntu `apt install ffmpeg` and the repo's `Dockerfile`; stock macOS Homebrew builds omit Chromaprint, so audio-fingerprint tests run in Linux/Docker or CI)
+
+### Quickstart
 
 You do not need a tuner or TV guide to test the pipeline:
 
 ```bash
-cp .env.example .env       # optionally add TMDB_API_KEY, XMLTV_URL, STREAM_1_M3U_URL
+cp .env.example .env       # configure TMDB_API_KEY, XMLTV_URL, STREAM_1_M3U_URL, or local paths
 uv sync
+uv run ruff check src tests
 uv run pytest
-uv run aircheck            # starts the web UI on :8080 and watches scratch/inbox/
+uv run aircheck            # starts the web UI on :8080 and watches $SCRATCH_ROOT/inbox/
 ```
+
+Key web UI pages and endpoints:
+
+- `/` — library catalog and copy inspection (`/copies/{id}`)
+- `/guide` & `/aired` — XMLTV schedule, active recordings, test clips, and airing history
+- `/trim` & `/trim/{id}` — manual frame-strip trim editor and automatic trim queue with undo
+- `/shows` & `/episodes` — followed series and unnumbered episode identification
+- `/sources`, `/jobs`, `/downloads`, `/review` — M3U stream sources, background job queue, and manual match review
+- `GET /health` — JSON health check (database, free disk space, and media mount markers; returns `503` when a marker is missing)
 
 Common CLI commands:
 
