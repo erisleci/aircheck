@@ -59,6 +59,23 @@ JOINED_MID_WINDOW_S = 6 * 60  # airing starting this soon after capture boot = m
 SHEET_KEEP_S = 48 * 3600  # keep contact-sheet JPEGs for inspection
 FRAME_MIN_DETAIL = 8.0  # std below this is flat (black/fade)
 TILE_W, TILE_H = 320, 180  # 3x2 grid ~968x368 (~45 KB); token budget is set by mediaResolution
+# Stuck-unknown verification looks back over every buffered segment since the last
+# identified programme: regular probes only see the latest 1-2 minutes of each 3-10 min
+# interval, so a short title card usually airs unseen between two probes.
+UNKNOWN_LOOKBACK_SEGS = 10  # cap; keeps the start of the stretch (title cards) + the latest
+UNKNOWN_VERIFY_FRAMES = 16  # 4x4 sheet for the stronger verifier
+UNKNOWN_VERIFY_TEXT_SLOTS = 6  # tiles reserved for title-card / credits-like frames
+UNKNOWN_VERIFY_PER_SEG = 12  # candidate frames per 60 s segment (one every ~5 s)
+TEXT_MIN_SCORE = 0.15  # share of rows dense with sharp edges (on-screen text)
+TEXT_DUP_DIST = 0.03  # edge maps closer than this show the same card
+UNKNOWN_STRETCH_NOTE = (
+    "Note: these frames are sampled from the last several minutes of the channel, in "
+    "chronological order, covering a stretch the regular check could not identify. The "
+    "earliest frames may still belong to the previous programme; identify the programme "
+    "shown in the LATER frames. A title card or credits among them is the strongest "
+    "evidence: use the names in the credits (writers, voices, studio) to tell which "
+    "production of a well-known story this is."
+)
 CRUISE_WANTED_S = 20 * 60  # probe spacing while cruising inside a confirmed wanted film
 CRUISE_SKIP_S = 25 * 60  # probe spacing inside a confirmed unwanted or mid-stream film
 CONFIRM_S = 180  # fast follow-up when confirming a possible switch or ad break
@@ -168,8 +185,49 @@ def _thumb_vec(path: Path) -> np.ndarray | None:
     return np.frombuffer(out[: 64 * 36], dtype=np.uint8).astype(np.float32)
 
 
+def _text_features(path: Path) -> tuple[float, np.ndarray] | None:
+    """(text score, coarse edge map) for one frame. On-screen text — title cards and
+    credits — gives many rows packed with sharp vertical strokes; the edge map tells two
+    different cards over the same background apart, which the 64x36 thumbnail cannot."""
+    try:
+        out = subprocess.run(
+            [FFMPEG, "-nostdin", "-v", "quiet", "-i", str(path),
+             "-vf", "scale=320:180,format=rgb24", "-frames:v", "1", "-f", "rawvideo", "-"],
+            capture_output=True, timeout=15,
+        ).stdout  # fmt: skip
+    except (subprocess.SubprocessError, OSError):
+        return None
+    n = 320 * 180 * 3
+    if len(out) < n:
+        return None
+    a = np.frombuffer(out[:n], dtype=np.uint8).astype(np.float32).reshape(180, 320, 3)
+    a = a[18:-18, 32:-32]  # drop the borders, where channel logos sit
+    # Strongest step in any colour channel: yellow credits over a pale sky barely differ
+    # in grey but differ sharply in blue.
+    grad = np.abs(np.diff(a, axis=1)).max(axis=2)
+    edges = (grad > 60).astype(np.float32)[:, :255]
+    score = float((edges.sum(axis=1) > 25).mean())
+    return score, edges.reshape(36, 4, 51, 5).mean(axis=(1, 3))
+
+
+def _select_text(paths: list[Path], k: int) -> list[Path]:
+    """Up to k text-like frames, highest score first, skipping repeats of the same card."""
+    feats = [(p, f) for p in paths if (f := _text_features(p)) is not None]
+    feats = [(p, f) for p, f in feats if f[0] >= TEXT_MIN_SCORE]
+    feats.sort(key=lambda x: x[1][0], reverse=True)
+    picked: list[tuple[Path, np.ndarray]] = []
+    for p, (_, emap) in feats:
+        if len(picked) >= k:
+            break
+        if all(float(np.abs(emap - q).mean()) >= TEXT_DUP_DIST for _, q in picked):
+            picked.append((p, emap))
+    return [p for p, _ in picked]
+
+
 def _select_diverse(cands: list[tuple[Path, np.ndarray]], k: int) -> list[Path]:
     """Pick up to k detailed, visually distinct frames, preserving chronological order."""
+    if k <= 0:
+        return []
     if len(cands) <= k:
         return [p for p, _ in cands]
     stds = [float(v.std()) for _, v in cands]
@@ -196,10 +254,17 @@ def _select_diverse(cands: list[tuple[Path, np.ndarray]], k: int) -> list[Path]:
 
 
 def build_contact_sheet(
-    seg_paths: list[Path], out_path: Path, *, max_frames: int = 6
+    seg_paths: list[Path],
+    out_path: Path,
+    *,
+    max_frames: int = 6,
+    per_seg: int | None = None,
+    text_slots: int = 0,
 ) -> tuple[Path, int] | None:
     """Sample diverse frames across `seg_paths` and tile them into one JPEG at `out_path`.
-    Returns `(out_path, frame_count)`, or None when no frames could be decoded."""
+    `per_seg` fixes the candidates sampled per segment; `text_slots` reserves up to that
+    many tiles for title-card / credits-like frames. Returns `(out_path, frame_count)`,
+    or None when no frames could be decoded."""
     existing = [p for p in seg_paths if p.exists() and p.stat().st_size > 10_000]
     if not existing:
         return None
@@ -207,7 +272,8 @@ def build_contact_sheet(
     with tempfile.TemporaryDirectory(prefix="watch-frames-") as tmp:
         tmp_dir = Path(tmp)
         cands: list[tuple[Path, np.ndarray]] = []
-        per_seg = max(3, min(12, 18 // len(existing)))
+        if per_seg is None:
+            per_seg = max(3, min(12, 18 // len(existing)))
         idx = 0
         for seg in existing:
             dur = recorder.segment_length(seg) or 60.0
@@ -235,8 +301,17 @@ def build_contact_sheet(
 
         if not cands:
             return None
-        chosen = _select_diverse(cands, max_frames)
-        cols = 3 if len(chosen) > 4 else (2 if len(chosen) > 1 else 1)
+        order = {p: i for i, (p, _) in enumerate(cands)}
+        texts = (
+            _select_text([p for p, _ in cands], min(text_slots, max_frames))
+            if text_slots > 0
+            else []
+        )
+        rest = [c for c in cands if c[0] not in set(texts)]
+        chosen = sorted(
+            texts + _select_diverse(rest, max_frames - len(texts)), key=order.__getitem__
+        )
+        cols = 4 if len(chosen) > 9 else 3 if len(chosen) > 4 else (2 if len(chosen) > 1 else 1)
         rows = (len(chosen) + cols - 1) // cols
         seq_dir = tmp_dir / "chosen"
         seq_dir.mkdir()
@@ -1484,6 +1559,40 @@ def _opening_verify_segments(
     return opening[:2] + [segs[-1][1]]
 
 
+def _unknown_stretch_segments(
+    conn: sqlite3.Connection,
+    seg_dir: Path,
+    watch_id: int,
+    segs: list[tuple[int, Path]],
+) -> list[Path] | None:
+    """Every buffered segment since the last identified programme, up to the probe's
+    newest segment, so the verifier also sees the minutes that aired between probes
+    (where the new programme's title card usually is). Past `UNKNOWN_LOOKBACK_SEGS`,
+    keep the start of the stretch plus the latest 2 segments. None when the stretch adds
+    nothing beyond the probe's own segments."""
+    last_known = conn.execute(
+        """SELECT segment_ts FROM watch_probes
+           WHERE watch_id = ? AND kind IN ('movie', 'episode') AND title IS NOT NULL
+           ORDER BY id DESC LIMIT 1""",
+        (watch_id,),
+    ).fetchone()
+    end = segs[-1][0]
+    # A probe covers its first segment and the one after it; start right after both.
+    after = last_known["segment_ts"] + recorder.SEGMENT_S + 5 if last_known else 0
+    stretch = [(s, p) for s, p in recorder.segments(seg_dir) if after < s <= end]
+    if len(stretch) > UNKNOWN_LOOKBACK_SEGS:
+        stretch = stretch[: UNKNOWN_LOOKBACK_SEGS - 2] + stretch[-2:]
+    if len(stretch) <= len(segs):
+        return None
+    return [p for _, p in stretch]
+
+
+def _detect(det: FrameDetector, sheet: Path, context: str | None) -> ProbeResult:
+    if context and isinstance(det, (GeminiDetector, OpenAIDetector, FallbackDetector)):
+        return det(sheet, context=context)
+    return det(sheet)
+
+
 class Watcher(threading.Thread):
     """Continuously streams every enabled `stream_watches` row and runs periodic vision
     probes to detect and optionally record movies."""
@@ -1759,7 +1868,8 @@ class Watcher(threading.Thread):
     ) -> ProbeResult:
         """Double-check wanted, uncertain, or bouncing movie detections blindly (without
         continuity bias) using the stronger verifier model—and opening title-card frames
-        when available."""
+        when available. A stuck unknown is re-checked on a denser sheet covering every
+        segment since the last identified programme, favouring title cards and credits."""
         reason = should_verify_probe(conn, watch, probe)
         if reason is None:
             return probe
@@ -1779,10 +1889,25 @@ class Watcher(threading.Thread):
                 vbuilt = build_contact_sheet(open_segs, vpath)
                 if vbuilt is not None:
                     verify_sheet = vbuilt[0]
+        verify_ctx: str | None = None
+        if reason == "stuck unknown":
+            stretch = _unknown_stretch_segments(conn, seg_dir, watch["id"], segs)
+            if stretch:
+                vpath = sheet.with_name(f"{now}-verify.jpg")
+                vbuilt = build_contact_sheet(
+                    stretch,
+                    vpath,
+                    max_frames=UNKNOWN_VERIFY_FRAMES,
+                    per_seg=UNKNOWN_VERIFY_PER_SEG,
+                    text_slots=UNKNOWN_VERIFY_TEXT_SLOTS,
+                )
+                if vbuilt is not None:
+                    verify_sheet = vbuilt[0]
+                    verify_ctx = UNKNOWN_STRETCH_NOTE
 
         if verifier is not None:
             try:
-                vprobe = verifier(verify_sheet)
+                vprobe = _detect(verifier, verify_sheet, verify_ctx)
                 vprobe = resolve_probe(conn, self.s, vprobe)
                 log.info(
                     "watch %s: verified (%s) %r -> %s %r (%s, %s)",

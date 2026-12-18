@@ -846,3 +846,119 @@ def test_title_card_switches_immediately_and_stuck_unknown_verifies_once(tmp_pat
     watch.apply_probe(conn, s, w(), unk, seg_ts=t0 + 1200, seg_end_ts=t0 + 1260, now=t0 + 1260)
     assert watch.should_verify_probe(conn, w(), unk) is None
     conn.close()
+
+
+def _raw_frame(path: Path, rgb) -> None:
+    """Write a 320x180 RGB numpy frame to `path` as a PNG."""
+    import numpy as np
+
+    arr = np.asarray(rgb, dtype=np.uint8)
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "320x180", "-i", "-",
+            "-frames:v", "1", str(path),
+        ],
+        input=arr.tobytes(),
+        check=True,
+        timeout=30,
+    )  # fmt: skip
+
+
+def test_text_frames_are_picked_and_repeats_dropped(tmp_path: Path):
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    # Pale sky with yellow "lettering": dense thin strokes in two horizontal bands.
+    card = np.zeros((180, 320, 3), dtype=np.uint8)
+    card[:] = (150, 200, 240)
+    for band in (60, 100):
+        for x in range(40, 280, 4):
+            if rng.random() < 0.8:
+                card[band : band + 14, x : x + 2] = (255, 220, 0)
+    other = np.zeros_like(card)
+    other[:] = (150, 200, 240)
+    for band in (40, 120):  # a different card: lettering on other lines
+        for x in range(30, 290, 3):
+            if rng.random() < 0.8:
+                other[band : band + 14, x : x + 1] = (255, 220, 0)
+    plain = np.zeros((180, 320, 3), dtype=np.uint8)
+    plain[:] = (90, 140, 60)
+    plain[40:140, 120:200] = (200, 60, 60)  # one big flat shape, no text
+
+    paths = []
+    for name, img in (("a", plain), ("b", card), ("c", card), ("d", other)):
+        p = tmp_path / f"{name}.png"
+        _raw_frame(p, img)
+        paths.append(p)
+
+    feats = {p.stem: watch._text_features(p) for p in paths}
+    assert feats["b"][0] >= watch.TEXT_MIN_SCORE
+    assert feats["a"][0] < watch.TEXT_MIN_SCORE
+    picked = watch._select_text(paths, 5)
+    # The plain frame is skipped and the repeated card counts once.
+    assert [p.stem for p in picked] in (["b", "d"], ["d", "b"], ["c", "d"], ["d", "c"])
+
+
+def test_stuck_unknown_verifies_on_the_whole_unknown_stretch(tmp_path: Path):
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+    sid = _add_source(conn, "dedicated")
+    wid = watch.create_watch(
+        conn,
+        source_id=sid,
+        stream_name="Kids 24/7",
+        stream_url="http://tuner.local/kids.ts",
+    )
+
+    def w():
+        return conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+
+    t0 = 1_700_000_000
+    seg_dir = watch.watch_segments_dir(s, wid)
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(10):
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=5:duration=3,hue=h={i * 36}",
+                "-c:v", "mpeg2video", "-f", "mpegts", str(seg_dir / f"{t0 + i * 60}.ts"),
+            ],
+            check=True,
+            timeout=30,
+        )  # fmt: skip
+
+    # A known programme probed on segments t0 and t0+60, then two unknowns.
+    known = watch.ProbeResult(kind="episode", title="Tom and Jerry", confidence="high")
+    watch.apply_probe(conn, s, w(), known, seg_ts=t0, seg_end_ts=t0 + 120, now=t0 + 140)
+    unk = watch.ProbeResult(kind="unknown", confidence="low")
+    watch.apply_probe(
+        conn, s, w(), unk, seg_ts=t0 + 300, seg_end_ts=t0 + 420, now=t0 + 440
+    )
+    assert watch.should_verify_probe(conn, w(), unk) == "stuck unknown"
+
+    segs = [(t0 + 480, seg_dir / f"{t0 + 480}.ts"), (t0 + 540, seg_dir / f"{t0 + 540}.ts")]
+    stretch = watch._unknown_stretch_segments(conn, seg_dir, wid, segs)
+    # Everything after the known probe's two segments, up to the newest probed segment.
+    assert stretch == [seg_dir / f"{t0 + i * 60}.ts" for i in range(2, 10)]
+
+    sheet = watch.watch_sheets_dir(s, wid) / f"{t0 + 600}.jpg"
+    sheet.parent.mkdir(parents=True, exist_ok=True)
+    sheet.write_bytes(b"\xff\xd8\xff\xd9")
+    seen: list[Path] = []
+
+    def fake_verifier(p: Path) -> watch.ProbeResult:
+        seen.append(p)
+        return watch.ProbeResult(
+            kind="movie", title="The Emperor's New Clothes", year=1991, confidence="high"
+        )
+
+    watcher = watch.Watcher(s, lambda: conn)
+    out = watcher._verify_if_needed(
+        conn, w(), unk, sheet, segs, seg_dir, t0 + 600, lambda p: unk, fake_verifier, False
+    )
+    watcher._pool.shutdown(wait=False)
+    assert out.title == "The Emperor's New Clothes"
+    assert seen and seen[0].name == f"{t0 + 600}-verify.jpg" and seen[0].stat().st_size > 1000
+    conn.close()
