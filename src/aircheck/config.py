@@ -89,6 +89,8 @@ class Settings(BaseSettings):
     # Trim recordings automatically once a channel or show has a few manual trims
     # to learn its idents from (docs/ARCHITECTURE.md, "Auto-trim").
     autotrim: bool = True
+    # Diarize and identify voice actors on healthy movie copies once models are present.
+    voice_enabled: bool = True
 
     whisper_model: str = "small"
     inbox_poll_s: int = 15
@@ -104,6 +106,16 @@ class Settings(BaseSettings):
 
     # Local directory holding optional reference catalog snapshots and images.
     archive_root: Path = Path("/srv/media/archive")
+
+    # Static catalog & object-storage publishing (S3-compatible R2).
+    r2_account_id: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: SecretStr | None = None
+    r2_bucket: str = "aircheck-media"
+    publish_site_url: str = "https://example.com"
+    publish_stream_url: str = "https://stream.example.com"
+    publish_work_dir: Path | None = None
+    publish_out_dir: Path | None = None
 
     @property
     def marker_paths(self) -> list[Path]:
@@ -148,6 +160,16 @@ class Settings(BaseSettings):
     @property
     def watch_dir(self) -> Path:
         return self.scratch_root / "watch"
+
+    @property
+    def voice_clips_dir(self) -> Path:
+        return self.scratch_root / "voice-clips"
+
+    @property
+    def publish_tmp_dir(self) -> Path:
+        if self.publish_work_dir is not None:
+            return self.publish_work_dir
+        return self.appdata_root / "aircheck" / "publish-tmp"
 
     @cached_property
     def stream_sources(self) -> list[StreamSource]:

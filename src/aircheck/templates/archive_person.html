@@ -5,6 +5,18 @@
   {% if p.photo %}<img src="/archive/file/{{ p.photo|urlencode }}" alt="" style="width:96px;height:96px;border-radius:50%;object-fit:cover">{% endif %}
   <div><h1>{{ p.name }}</h1>{% if p.born %}<p class="sub">Born {{ p.born }}</p>{% endif %}</div>
 </div>
+{% if voice_sample and voice_sample.sample_copy_id and voice_sample.sample_clip %}
+<div class="card" style="padding:12px 14px;margin-bottom:14px;display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+  <div class="grow">
+    <div class="title">Voice sample</div>
+    <div class="small muted">
+      From <a href="/copies/{{ voice_sample.sample_copy_id }}">{{ voice_sample.sample_title or ('Copy #' ~ voice_sample.sample_copy_id) }}</a>
+      ({{ voice_sample.sample_clip[0] | mmss }}) · {{ voice_sample.n_films }} film{{ 's' if voice_sample.n_films != 1 }} enrolled
+    </div>
+  </div>
+  <audio controls preload="none" src="/voice/clip/{{ voice_sample.sample_copy_id }}?start={{ '%.2f' % voice_sample.sample_clip[0] }}&amp;end={{ '%.2f' % voice_sample.sample_clip[1] }}" style="height:34px"></audio>
+</div>
+{% endif %}
 <div class="card">
 <table class="hist">
   <tr><th>Title</th><th>Role</th><th class="wide">Dub</th></tr>

@@ -45,6 +45,71 @@
     </form>
     {% endif %}
 
+    <h2>Voices</h2>
+    <div class="card" style="padding:14px">
+      <div class="actions" style="justify-content:space-between;margin-bottom:{% if voice.predictions or voice.dub_checks %}12px{% else %}0{% endif %}">
+        <div>
+          {% if voice.clusters %}
+            <b>{{ voice.clusters }}</b> speaker cluster{{ 's' if voice.clusters != 1 }} analyzed.
+          {% else %}
+            <span class="muted">Not analyzed yet.</span>
+          {% endif %}
+          {% if voice_pending %}
+            <span class="small muted"> · Analysis {{ voice_pending.status }}…</span>
+          {% endif %}
+        </div>
+        <div class="actions">
+          <form class="inline" method="post" action="/voice/analyze/{{ c.id }}">
+            <input type="hidden" name="next" value="/copies/{{ c.id }}">
+            {% if voice.clusters %}<input type="hidden" name="force" value="1">{% endif %}
+            <button {% if voice_pending or not on_disk %}disabled{% endif %}>{{ 'Re-analyze voices' if voice.clusters else 'Analyze voices' }}</button>
+          </form>
+          <a class="btn" href="/voice">Voice review</a>
+        </div>
+      </div>
+
+      {% if voice.dub_checks %}
+      <div style="margin-bottom:10px">
+        <div class="small muted" style="margin-bottom:4px">Dub verification</div>
+        {% for d in voice.dub_checks %}
+        <div class="actions" style="margin-bottom:6px">
+          <span class="pill {{ 'on' if d.status == 'accepted' }}">{{ d.studio or 'Unknown studio' }}</span>
+          <span class="small num">{{ (d.prob * 100) | round | int }}%</span>
+          <span class="small muted">{{ d.matched_n }}/{{ d.enrolled_n }} voices matched ({{ d.status }})</span>
+          {% if d.status == 'suggested' %}
+          <form class="inline" method="post" action="/voice/dubs/{{ d.id }}/accept">
+            <input type="hidden" name="next" value="/copies/{{ c.id }}">
+            <button class="primary">Confirm dub</button>
+          </form>
+          <form class="inline" method="post" action="/voice/dubs/{{ d.id }}/reject">
+            <input type="hidden" name="next" value="/copies/{{ c.id }}">
+            <button class="danger">Reject</button>
+          </form>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if voice.predictions %}
+      <div>
+        <div class="small muted" style="margin-bottom:4px">Recognized actors</div>
+        <div class="chips">
+          {% for p in voice.predictions %}
+          <span class="chip">
+            <a href="/archive/person/{{ p.person_id }}">{{ p.actor_name }}</a>
+            · <span class="num">{{ (p.prob * 100) | round | int }}%</span>
+            {% if p.status == 'accepted' %}<span class="h-ok">confirmed</span>
+            {% elif p.status == 'auto' %}<span class="h-ok">auto</span>
+            {% elif p.status == 'rejected' %}<span class="h-bad">rejected</span>
+            {% else %}<span class="muted">suggested</span>{% endif %}
+          </span>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+    </div>
+
     <h2>Delete</h2>
     <form method="post" action="/copies/{{ c.id }}/delete" class="actions"
           onsubmit="return confirm('Delete {{ name | replace("'", "") }}? The file goes to trash/, where it can be fetched back until trash is emptied.')">

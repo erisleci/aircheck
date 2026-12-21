@@ -542,6 +542,239 @@ def watch_cmd(settings: Settings, args: argparse.Namespace) -> None:
         return
 
 
+def voice_cmd(settings: Settings, args: argparse.Namespace) -> None:
+    """Voice-actor recognition: status, models, analyze, or enroll."""
+    from . import db, voice
+
+    conn = db.connect(settings.db_path)
+    db.migrate(conn)
+    if args.action == "status":
+        missing = voice.missing_models(settings.models_dir)
+        s = voice.summary(conn)
+        state = "ready" if not missing else f"missing ({', '.join(missing)})"
+        print(f"models:   {state} [{voice.voice_models_dir(settings.models_dir)}]")
+        print(
+            f"films:    {s['analyzed_copies']}/{s['eligible_copies']} analyzed"
+            f" ({s['unanalyzed_copies']} remaining)"
+        )
+        print(f"actors:   {s['enrolled_actors']} enrolled")
+        print(
+            f"pending:  {s['dub_pending']} dub checks, {s['actor_pending']} actor suggestions"
+        )
+        print(
+            f"decided:  {s['auto_applied']} auto, {s['accepted']} accepted,"
+            f" {s['rejected']} rejected"
+        )
+        return
+
+    if args.action == "models":
+        paths = voice.ensure_models(settings.models_dir, download=True)
+        for name, path in sorted(paths.items()):
+            size_mb = path.stat().st_size / 1e6 if path.exists() else 0.0
+            print(f"  {name:<16} {size_mb:6.1f} MB  {path}")
+        return
+
+    if args.action == "analyze":
+        if args.copy:
+            for cid in args.copy:
+                n = voice.analyze_copy(
+                    conn,
+                    cid,
+                    settings.models_dir,
+                    force=args.force,
+                    threads=args.threads,
+                )
+                print(f"copy #{cid}: {n} speaker clusters")
+        elif args.all:
+            res = voice.backfill(
+                conn,
+                settings.models_dir,
+                limit=args.limit,
+                threads=args.threads,
+                progress=lambda *p: print(f"  progress: {p}", flush=True),
+            )
+            print(
+                f"backfill: {res['analyzed']} analyzed, {res['failed']} failed,"
+                f" {res.get('remaining', 0)} remaining"
+            )
+        else:
+            raise SystemExit("usage: aircheck voice analyze --copy ID | --all [--limit N]")
+        return
+
+    if args.action == "enroll":
+        st = voice.enroll_and_score(
+            conn,
+            min_films=args.min_films,
+            auto_prob=args.auto_prob,
+            suggest_prob=args.suggest_prob,
+        )
+        print(
+            f"known_films={st.known_films} enrolled_actors={st.enrolled_actors}"
+            f" scored_copies={st.scored_copies} auto={st.auto_applied}"
+            f" suggested={st.suggested} dub_checks={st.dub_checks}"
+        )
+        return
+
+
+def _fmt_bytes(n: int) -> str:
+    if n >= 1 << 30:
+        return f"{n / (1 << 30):.2f} GiB"
+    if n >= 1 << 20:
+        return f"{n / (1 << 20):.1f} MiB"
+    return f"{n} B"
+
+
+def publish_cmd(settings: Settings, args: argparse.Namespace) -> None:
+    """Transcode/remux movie copies, upload to R2, and export static catalog.json."""
+    import sqlite3
+
+    from . import db, publish
+
+    if args.dry_run and not args.export_only and settings.db_path.is_file():
+        conn = sqlite3.connect(f"file:{settings.db_path}?mode=ro", uri=True, timeout=30)
+        conn.row_factory = sqlite3.Row
+    else:
+        conn = db.connect(settings.db_path)
+        db.migrate(conn)
+
+    try:
+        out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
+        if args.export_only:
+            if out_dir is None:
+                raise SystemExit("--export-only requires --out-dir PATH")
+            cat = publish.export_catalog(
+                conn,
+                settings,
+                out_dir=out_dir,
+                include_unpublished=args.include_unpublished,
+            )
+            dub_count = sum(len(m["dubs"]) for m in cat["movies"])
+            print(
+                f"Exported {len(cat['movies'])} movies ({dub_count} dubs) to "
+                f"{out_dir / 'catalog.json'}"
+            )
+            return
+
+        strategy: publish.Strategy = args.strategy
+        rows = publish.select_copies(
+            conn,
+            strategy=strategy,
+            title_id=args.title_id,
+            limit=args.limit,
+        )
+        if not rows:
+            print("Nothing to publish.")
+            if out_dir is not None and not args.dry_run:
+                cat = publish.export_catalog(
+                    conn,
+                    settings,
+                    out_dir=out_dir,
+                    include_unpublished=args.include_unpublished,
+                )
+                print(f"Exported {len(cat['movies'])} movies to {out_dir / 'catalog.json'}")
+            return
+
+        r2: publish.R2Client | None = None
+        if not args.dry_run:
+            try:
+                r2 = publish.R2Client.from_settings(settings)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from None
+
+        counts: dict[str, int] = {"remux": 0, "audio_transcode": 0, "reencode": 0, "skip": 0}
+        failed = 0
+        total_src = 0
+        total_est = 0
+        total_out = 0
+
+        max_gb = args.max_gb if args.max_gb is not None else publish.get_max_gb(conn)
+
+        try:
+            for row in rows:
+                if not args.dry_run and publish.over_storage_cap(conn, max_gb):
+                    used_gb = publish.total_published_bytes(conn) / 1e9
+                    print(f"Storage cap reached ({used_gb:.2f} GB >= {max_gb:g} GB); stopping.")
+                    break
+                res = publish.publish_copy(
+                    conn,
+                    settings,
+                    row,
+                    r2=r2,
+                    strategy=strategy,
+                    dry_run=args.dry_run,
+                )
+                p = res.plan
+                counts[p.action] = counts.get(p.action, 0) + 1
+                src_bytes = p.media.size_bytes if p.media else 0
+                if p.action != "skip":
+                    total_src += src_bytes
+                    total_est += p.estimated_size_bytes
+                if res.output_size:
+                    total_out += res.output_size
+                if res.status == "failed":
+                    failed += 1
+
+                yr = f" ({res.year})" if res.year else ""
+                if p.media:
+                    info = (
+                        f"{p.media.video_codec or '?'}/{p.media.pix_fmt or '?'} "
+                        f"{p.media.width or '?'}x{p.media.height or '?'} "
+                        f"{p.media.total_bitrate // 1000}k {_fmt_bytes(src_bytes)}"
+                    )
+                else:
+                    info = "no-probe"
+                extra = (
+                    f" -> {_fmt_bytes(p.estimated_size_bytes)}"
+                    if args.dry_run and p.action != "skip"
+                    else ""
+                )
+                if res.r2_key:
+                    extra = f" -> {res.r2_key} ({_fmt_bytes(res.output_size or 0)}, {res.status})"
+                elif res.error:
+                    extra = f" -> FAILED: {res.error}"
+                print(
+                    f"#{p.copy_id:<5d} [{p.action:<15s}] {res.title_label}{yr} [{res.studio}] "
+                    f"| {info} | {p.reason}{extra}"
+                )
+                for w in p.warnings:
+                    print(f"       WARNING: {w}")
+        finally:
+            if r2 is not None:
+                r2.close()
+
+        summary = (
+            f"Summary (strategy {strategy.upper()}): "
+            f"remux={counts['remux']} audio_transcode={counts['audio_transcode']} "
+            f"reencode={counts['reencode']} skip={counts['skip']}"
+        )
+        if failed:
+            summary += f" failed={failed}"
+        if args.dry_run:
+            saved_pct = (1.0 - total_est / total_src) * 100 if total_src else 0.0
+            summary += (
+                f" | source={_fmt_bytes(total_src)} -> est={_fmt_bytes(total_est)} "
+                f"({saved_pct:+.1f}% savings)"
+            )
+        elif total_out:
+            summary += f" | source={_fmt_bytes(total_src)} -> output={_fmt_bytes(total_out)}"
+        print(summary)
+
+        if out_dir is not None and not args.dry_run:
+            cat = publish.export_catalog(
+                conn,
+                settings,
+                out_dir=out_dir,
+                include_unpublished=args.include_unpublished,
+            )
+            dub_count = sum(len(m["dubs"]) for m in cat["movies"])
+            print(
+                f"Exported {len(cat['movies'])} movies ({dub_count} dubs) to "
+                f"{out_dir / 'catalog.json'}"
+            )
+    finally:
+        conn.close()
+
+
 def main() -> None:
     from .sources import ALL_SITES
 
@@ -633,6 +866,53 @@ def main() -> None:
     wt.add_argument(
         "--unreserve", action="store_true", help="clear watch_only on source when removing"
     )
+    vc = sub.add_parser("voice", help="voice-actor recognition: status, models, analyze, enroll")
+    vc.add_argument(
+        "action",
+        choices=["status", "models", "analyze", "enroll"],
+        nargs="?",
+        default="status",
+    )
+    vc.add_argument("--copy", type=int, action="append", help="analyze: copy id (repeatable)")
+    vc.add_argument("--all", action="store_true", help="analyze: every unanalyzed movie copy")
+    vc.add_argument("--limit", type=int, help="analyze --all: max copies to analyze")
+    vc.add_argument("--force", action="store_true", help="analyze: re-analyze even if done")
+    vc.add_argument("--threads", type=int, default=2, help="analyze: ONNX/CPU threads")
+    vc.add_argument("--min-films", type=int, default=3, help="enroll: minimum films per actor")
+    vc.add_argument("--auto-prob", type=float, default=0.95, help="enroll: auto-apply threshold")
+    vc.add_argument("--suggest-prob", type=float, default=0.55, help="enroll: suggest threshold")
+    pb = sub.add_parser(
+        "publish", help="transcode/remux movie copies, upload to R2, and export catalog.json"
+    )
+    pb.add_argument(
+        "--strategy",
+        choices=["c", "e"],
+        default="c",
+        help="encoding budget strategy: c (default) or e (tighter bitrate cap)",
+    )
+    pb.add_argument("--limit", type=int, help="process at most N unpublished movies")
+    pb.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="probe and print plan + estimated final size without encoding or uploading",
+    )
+    pb.add_argument(
+        "--export-only",
+        action="store_true",
+        help="only write catalog.json and posters to --out-dir",
+    )
+    pb.add_argument("--out-dir", help="directory to write catalog.json and posters/")
+    pb.add_argument("--title-id", type=int, help="publish a single specific title id")
+    pb.add_argument(
+        "--include-unpublished",
+        action="store_true",
+        help="export catalog including unpublished copies (for local preview)",
+    )
+    pb.add_argument(
+        "--max-gb",
+        type=float,
+        help="stop publishing once total R2 storage reaches this decimal GB cap",
+    )
     args = parser.parse_args()
 
     settings = Settings()
@@ -656,6 +936,10 @@ def main() -> None:
         autotrim_cmd(settings, args)
     elif args.cmd == "watch":
         watch_cmd(settings, args)
+    elif args.cmd == "voice":
+        voice_cmd(settings, args)
+    elif args.cmd == "publish":
+        publish_cmd(settings, args)
     else:
         serve(settings)
 

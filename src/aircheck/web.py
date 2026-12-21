@@ -7,6 +7,7 @@ file through ingest again) becomes a job, so a page never waits on ffmpeg.
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import sqlite3
@@ -18,10 +19,16 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from fastapi.templating import Jinja2Templates
 
-from . import db, jobs, media, reference, sources, tracker, trim, watch, window
+from . import db, jobs, media, publish, reference, sources, tracker, trim, voice, watch, window
 from .ingest import Ingester, IngestError
 from .matcher import Matcher, Query, search
 from .tmdb import is_tv_link, parse_tmdb_ref
@@ -121,7 +128,16 @@ def _parse_clock(v: str) -> float | None:
     return total
 
 
+def _mmss(s: float | None) -> str:
+    """Seconds as m:ss, or h:mm:ss from 1 hour up."""
+    s = max(0, int(s or 0))
+    if s >= 3600:
+        return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+    return f"{s // 60}:{s % 60:02d}"
+
+
 templates.env.filters["clock"] = _clock
+templates.env.filters["mmss"] = _mmss
 
 
 def counts(conn: sqlite3.Connection, year_cutoff: int) -> dict[str, int]:
@@ -141,7 +157,11 @@ def counts(conn: sqlite3.Connection, year_cutoff: int) -> dict[str, int]:
              (SELECT count(*) FROM recordings WHERE status = 'recording') AS recording,
              (SELECT count(*) FROM recordings WHERE status = 'scheduled') AS scheduled,
              (SELECT count(*) FROM stream_watches WHERE enabled = 1) AS watching,
-             (SELECT count(*) FROM copies WHERE needs_trim = 1) AS trim""",
+             (SELECT count(*) FROM copies WHERE needs_trim = 1) AS trim,
+             (SELECT count(*) FROM voice_predictions WHERE status = 'suggested')
+               + (SELECT count(*) FROM voice_dub_checks WHERE status = 'suggested') AS voices,
+             (SELECT count(*) FROM jobs WHERE type IN ('publish', 'publish_upload')
+                AND status IN ('queued', 'running')) AS publish_active""",
         {"cutoff": year_cutoff},
     ).fetchone()
     missing = len(sources.missing_items(conn, year_cutoff=year_cutoff))
@@ -227,6 +247,11 @@ def copy_page(request: Request, copy_id: int, conn: sqlite3.Connection = Conn):
            AND type IN ('refile', 'relabel') AND json_extract(payload, '$.copy_id') = ?""",
         (copy_id,),
     ).fetchone()
+    voice_pending = conn.execute(
+        """SELECT * FROM jobs WHERE status IN ('queued', 'running')
+           AND type = 'voice_analyze' AND json_extract(payload, '$.copy_id') = ?""",
+        (copy_id,),
+    ).fetchone()
     return render(
         request,
         conn,
@@ -239,6 +264,8 @@ def copy_page(request: Request, copy_id: int, conn: sqlite3.Connection = Conn):
         review=review,
         other_dub=other_dub,
         pending=pending,
+        voice=voice.copy_voice_info(conn, copy_id),
+        voice_pending=voice_pending,
         on_disk=Path(c["path"]).exists(),
     )
 
@@ -582,6 +609,18 @@ def downloads(request: Request, conn: sqlite3.Connection = Conn):
             return "Clean up old files"
         if t == "rename":
             return "Rename film folders"
+        if t == "voice_analyze":
+            return f"Analyze voices in {copy_film(p.get('copy_id'))}"
+        if t == "voice_enroll":
+            return "Enroll voiceprints & score films"
+        if t == "voice_backfill":
+            return "Analyze missing films' voices"
+        if t == "publish":
+            return f"Publish {copy_film(p.get('copy_id'))}"
+        if t == "publish_upload":
+            return f"Upload {copy_film(p.get('copy_id'))}"
+        if t == "publish_auto":
+            return "Overnight auto-publish check"
         return t
 
     def progress(j) -> str | None:
@@ -628,6 +667,15 @@ def _scheduled(settings) -> list[tuple[str, str, str, str]]:
          f" {settings.series_repeat_keep_d} days.", "every 12 h"),
         ("rename", "Rename folders",
          "Renames film folders filed under an older naming.", "when the app starts"),
+        ("voice_enroll", "Voice enrollment",
+         "Builds actor voiceprints from known films and scores analyzed copies.",
+         "every 24 h"),
+        ("voice_backfill", "Voice analysis",
+         "Diarizes and embeds unanalyzed movie copies, then re-enrolls and scores.",
+         "on demand"),
+        ("publish_auto", "Overnight publish",
+         "Queues the next unpublished movie copy during the night window when auto-publish is on.",
+         "every 10 min"),
     ]  # fmt: skip
 
 
@@ -685,7 +733,7 @@ def jobs_run(request: Request, conn: sqlite3.Connection = Conn, type: str = Form
             (type,),
         ).rowcount
     if not moved:
-        jobs.enqueue(conn, type, {"repeat": True})
+        jobs.enqueue(conn, type, {"repeat": type != "voice_backfill"})
     busy = conn.execute("SELECT type FROM jobs WHERE status = 'running' LIMIT 1").fetchone()
     if busy:
         return back("/jobs", f"{name} runs once the job running now ({busy['type']}) is done.")
@@ -951,7 +999,14 @@ def archive_person(request: Request, person_id: int, conn: sqlite3.Connection = 
            WHERE c.person_id = ? ORDER BY r.year, r.title_en""",
         (person_id,),
     ).fetchall()
-    return render(request, conn, "archive_person.html", p=p, roles=roles)
+    return render(
+        request,
+        conn,
+        "archive_person.html",
+        p=p,
+        roles=roles,
+        voice_sample=voice.actor_sample(conn, person_id),
+    )
 
 
 # ---- guide ------------------------------------------------------------------
@@ -1889,6 +1944,29 @@ def _sheet_url(watch_id: int, sheet_path: str | None) -> str | None:
     return f"/watch/sheets/{watch_id}/{p.name}"
 
 
+def _airing_link(conn: sqlite3.Connection, airing: sqlite3.Row | None) -> str | None:
+    """Where an airing's title should link: our best copy of it if we have one,
+    else its TMDB page. There is no per-title page."""
+    if airing is None:
+        return None
+    if airing["title_id"]:
+        c = conn.execute(
+            "SELECT id FROM copies WHERE title_id = ? ORDER BY height DESC, id LIMIT 1",
+            (airing["title_id"],),
+        ).fetchone()
+        if c is not None:
+            return f"/copies/{c['id']}"
+    tmdb_id = airing["tmdb_id"]
+    if not tmdb_id and airing["title_id"]:
+        t = conn.execute(
+            "SELECT tmdb_id FROM titles WHERE id = ?", (airing["title_id"],)
+        ).fetchone()
+        tmdb_id = t["tmdb_id"] if t else None
+    if tmdb_id:
+        return f"https://www.themoviedb.org/movie/{tmdb_id}"
+    return None
+
+
 @router.get("/watch", response_class=HTMLResponse)
 def watch_page(request: Request, conn: sqlite3.Connection = Conn):
     from . import openai_auth, recorder
@@ -1922,6 +2000,7 @@ def watch_page(request: Request, conn: sqlite3.Connection = Conn):
             {
                 "w": w,
                 "current": cur,
+                "current_link": _airing_link(conn, cur),
                 "last_probe": last_probe,
                 "sheet_url": _sheet_url(w["id"], last_probe["sheet_path"]) if last_probe else None,
                 "segments": segs,
@@ -1929,11 +2008,14 @@ def watch_page(request: Request, conn: sqlite3.Connection = Conn):
                 "probe_mode": mode,
             }
         )
-    airings = conn.execute(
-        """SELECT a.*, w.stream_name FROM watch_airings a
-           JOIN stream_watches w ON w.id = a.watch_id
-           ORDER BY a.started_at DESC LIMIT 40"""
-    ).fetchall()
+    airings = [
+        {**dict(a), "link": _airing_link(conn, a)}
+        for a in conn.execute(
+            """SELECT a.*, w.stream_name FROM watch_airings a
+               JOIN stream_watches w ON w.id = a.watch_id
+               ORDER BY a.started_at DESC LIMIT 40"""
+        ).fetchall()
+    ]
     probes_raw = conn.execute(
         """SELECT p.*, w.stream_name FROM watch_probes p
            JOIN stream_watches w ON w.id = p.watch_id
@@ -2082,6 +2164,30 @@ def watch_openai_start(request: Request):
     )
 
 
+@router.api_route("/watch/{wid}/live.m3u8", methods=["GET", "HEAD"])
+def watch_live_playlist(request: Request, wid: int):
+    """The channel as HLS, from the watch's own buffer: no extra stream connection."""
+    seg_dir = watch.watch_segments_dir(request.app.state.settings, wid)
+    text = watch.live_playlist(seg_dir, wid)
+    if text is None:
+        raise HTTPException(404, "nothing buffered yet")
+    return Response(
+        "" if request.method == "HEAD" else text,
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.api_route("/watch/{wid}/live/{name}", methods=["GET", "HEAD"])
+def watch_live_segment(request: Request, wid: int, name: str):
+    if not re.fullmatch(r"\d+\.ts", name):
+        raise HTTPException(404, "not found")
+    path = watch.watch_segments_dir(request.app.state.settings, wid) / name
+    if not path.is_file():
+        raise HTTPException(404, "not found")
+    return FileResponse(path, media_type="video/mp2t")
+
+
 @router.get("/watch/openai/callback")
 def watch_openai_callback(
     request: Request,
@@ -2137,3 +2243,414 @@ def watch_openai_logout(request: Request):
     store = openai_auth.OpenAIAuthStore(request.app.state.settings.openai_auth_path)
     store.logout()
     return back("/watch", "Signed out of ChatGPT.")
+
+
+# ---- voice recognition --------------------------------------------------------------
+
+
+def _voice_back(to: str | None, msg: str, default: str = "/voice") -> RedirectResponse:
+    from urllib.parse import parse_qsl, urlsplit
+
+    url = to if to and to.startswith("/") and not to.startswith("//") else default
+    u = urlsplit(url)
+    q = [(k, v) for k, v in parse_qsl(u.query) if k != "msg"]
+    q.append(("msg", msg))
+    return RedirectResponse(f"{u.path}?{urlencode(q)}", status_code=303)
+
+
+@router.get("/voice", response_class=HTMLResponse)
+def voice_page(
+    request: Request,
+    tab: str | None = None,
+    sort: str = "desc",
+    conn: sqlite3.Connection = Conn,
+):
+    settings = request.app.state.settings
+    stats = voice.summary(conn)
+    if tab is None:
+        tab = "dubs" if stats["dub_pending"] > 0 else "actors"
+    elif tab not in ("actors", "dubs", "applied", "rejected"):
+        tab = "actors"
+    sort = "asc" if sort == "asc" else "desc"
+
+    predictions: list[dict] = []
+    dub_checks: list[dict] = []
+    if tab == "actors":
+        predictions = voice.list_predictions(conn, statuses=("suggested",), sort=sort, limit=150)
+    elif tab == "dubs":
+        dub_checks = voice.list_dub_checks(conn, status="suggested", limit=100)
+    elif tab == "applied":
+        predictions = voice.list_predictions(
+            conn, statuses=("accepted", "auto"), sort=sort, limit=150
+        )
+        dub_checks = voice.list_dub_checks(conn, status="accepted", limit=100)
+    elif tab == "rejected":
+        predictions = voice.list_predictions(conn, statuses=("rejected",), sort=sort, limit=150)
+        dub_checks = voice.list_dub_checks(conn, status="rejected", limit=100)
+
+    backfill_job = conn.execute(
+        """SELECT status, progress FROM jobs WHERE type = 'voice_backfill'
+           AND status IN ('running', 'queued')
+           ORDER BY status = 'running' DESC, id LIMIT 1"""
+    ).fetchone()
+    enroll_job = conn.execute(
+        """SELECT status, progress FROM jobs WHERE type = 'voice_enroll'
+           AND (status = 'running' OR (status = 'queued' AND run_after <= unixepoch() + 60))
+           ORDER BY status = 'running' DESC, id LIMIT 1"""
+    ).fetchone()
+    return render(
+        request,
+        conn,
+        "voice.html",
+        stats=stats,
+        tab=tab,
+        sort=sort,
+        predictions=predictions,
+        dub_checks=dub_checks,
+        missing_models=voice.missing_models(settings.models_dir),
+        voice_enabled=settings.voice_enabled,
+        backfill_job=backfill_job,
+        backfill_progress=json.loads(backfill_job["progress"])
+        if backfill_job and backfill_job["progress"]
+        else None,
+        enroll_job=enroll_job,
+        enroll_progress=json.loads(enroll_job["progress"])
+        if enroll_job and enroll_job["progress"]
+        else None,
+    )
+
+
+@router.get("/voice/actors", response_class=HTMLResponse)
+def voice_actors_page(
+    request: Request,
+    q: str = "",
+    conn: sqlite3.Connection = Conn,
+):
+    stats = voice.summary(conn)
+    actors = voice.list_actors(conn, q=q, limit=500)
+    return render(
+        request,
+        conn,
+        "voice_actors.html",
+        stats=stats,
+        actors=actors,
+        q=q,
+    )
+
+
+@router.get("/voice/clip/{copy_id}")
+def voice_clip(
+    request: Request,
+    copy_id: int,
+    start: float,
+    end: float,
+    conn: sqlite3.Connection = Conn,
+):
+    c = conn.execute("SELECT path FROM copies WHERE id = ?", (copy_id,)).fetchone()
+    if c is None or not Path(c["path"]).is_file():
+        raise HTTPException(404, "copy not found on disk")
+    if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end <= start:
+        raise HTTPException(400, "invalid clip range")
+    clamped_end = min(end, start + 15.0)
+    clip_path = voice.render_clip(
+        Path(c["path"]),
+        copy_id,
+        start,
+        clamped_end,
+        request.app.state.settings.voice_clips_dir,
+    )
+    if not clip_path or not Path(clip_path).is_file():
+        raise HTTPException(404, "clip could not be rendered")
+    return FileResponse(
+        clip_path,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "max-age=86400"},
+    )
+
+
+@router.post("/voice/predictions/{pred_id}/{action}")
+def voice_prediction_action(
+    pred_id: int,
+    action: str,
+    next: str = Form("/voice?tab=actors"),
+    conn: sqlite3.Connection = Conn,
+):
+    if action == "accept":
+        row = voice.accept_prediction(conn, pred_id)
+        msg = "Confirmed voice actor."
+    elif action == "reject":
+        row = voice.reject_prediction(conn, pred_id)
+        msg = "Rejected voice actor suggestion."
+    elif action == "reset":
+        row = voice.reset_prediction(conn, pred_id)
+        msg = "Moved back to review."
+    else:
+        raise HTTPException(404, f"unknown action {action}")
+    if row is None:
+        raise HTTPException(404, "no such prediction")
+    return _voice_back(next, msg)
+
+
+@router.post("/voice/dubs/{check_id}/{action}")
+def voice_dub_action(
+    request: Request,
+    check_id: int,
+    action: str,
+    next: str = Form("/voice?tab=dubs"),
+    conn: sqlite3.Connection = Conn,
+):
+    if action == "accept":
+        row = voice.accept_dub_check(conn, check_id)
+        if row is None:
+            raise HTTPException(404, "no such dub check")
+        studio = row["studio"]
+        copy_id = row["copy_id"]
+        if studio:
+            c = conn.execute("SELECT path FROM copies WHERE id = ?", (copy_id,)).fetchone()
+            if c and Path(c["path"]).exists():
+                ing = Ingester(
+                    request.app.state.settings, conn, Matcher(conn, None), None, refresh=None
+                )
+                try:
+                    ing.relabel(copy_id, studio)
+                except IngestError as e:
+                    return _voice_back(
+                        next,
+                        f"Dub confirmed, but could not relabel copy: {e}",
+                        default="/voice?tab=dubs",
+                    )
+                refresh = request.app.state.refresh
+                if refresh:
+                    refresh()
+                return _voice_back(
+                    next,
+                    f"Confirmed dub ({studio}) and relabeled copy.",
+                    default="/voice?tab=dubs",
+                )
+            with conn:
+                conn.execute("UPDATE copies SET dub_label = ? WHERE id = ?", (studio, copy_id))
+            return _voice_back(
+                next, f"Confirmed dub ({studio}).", default="/voice?tab=dubs"
+            )
+        return _voice_back(next, "Confirmed dub.", default="/voice?tab=dubs")
+    if action == "reject":
+        row = voice.reject_dub_check(conn, check_id)
+        if row is None:
+            raise HTTPException(404, "no such dub check")
+        return _voice_back(next, "Rejected dub verification.", default="/voice?tab=dubs")
+    raise HTTPException(404, f"unknown action {action}")
+
+
+@router.post("/voice/run/{action}")
+def voice_run_action(
+    action: str,
+    next: str = Form("/voice"),
+    conn: sqlite3.Connection = Conn,
+):
+    if action == "backfill":
+        busy = conn.execute(
+            "SELECT 1 FROM jobs WHERE type = 'voice_backfill' AND status IN ('running', 'queued')"
+        ).fetchone()
+        if busy:
+            return _voice_back(next, "Voice analysis is already queued or running.")
+        jobs.enqueue(conn, "voice_backfill", {})
+        return _voice_back(next, "Queued voice analysis for missing films.")
+    if action == "enroll":
+        running = conn.execute(
+            "SELECT 1 FROM jobs WHERE type = 'voice_enroll' AND status = 'running'"
+        ).fetchone()
+        if running:
+            return _voice_back(next, "Voice enrollment is running right now.")
+        with conn:
+            moved = conn.execute(
+                """UPDATE jobs SET run_after = unixepoch(), updated_at = unixepoch()
+                   WHERE id = (SELECT id FROM jobs WHERE type = 'voice_enroll'
+                               AND status = 'queued' ORDER BY run_after, id LIMIT 1)"""
+            ).rowcount
+        if not moved:
+            jobs.enqueue(conn, "voice_enroll", {"repeat": False})
+        return _voice_back(next, "Queued voiceprint enrollment and scoring.")
+    raise HTTPException(404, f"unknown action {action}")
+
+
+@router.post("/voice/analyze/{copy_id}")
+def voice_analyze_copy(
+    copy_id: int,
+    force: str = Form(""),
+    next: str = Form(""),
+    conn: sqlite3.Connection = Conn,
+):
+    if not conn.execute("SELECT 1 FROM copies WHERE id = ?", (copy_id,)).fetchone():
+        raise HTTPException(404, "no such copy")
+    default = f"/copies/{copy_id}"
+    if jobs.pending(conn, "voice_analyze", "copy_id", copy_id):
+        return _voice_back(
+            next or default, "Voice analysis is already queued for this copy.", default
+        )
+    jobs.enqueue(conn, "voice_analyze", {"copy_id": copy_id, "force": bool(force)})
+    return _voice_back(next or default, "Voice analysis queued for this copy.", default)
+
+
+# ---- publish dashboard ----------------------------------------------------
+
+
+def _publish_back(to: str | None, msg: str) -> RedirectResponse:
+    return _voice_back(to, msg, default="/publish")
+
+
+@router.get("/publish", response_class=HTMLResponse)
+def publish_page(
+    request: Request,
+    filter: str = "all",  # noqa: A002
+    q: str = "",
+    conn: sqlite3.Connection = Conn,
+):
+    data = publish.dashboard(
+        conn,
+        request.app.state.settings,
+        filter_mode=filter,
+        q=q,
+    )
+    qs: dict[str, str] = {}
+    if data["filter"] != "all":
+        qs["filter"] = data["filter"]
+    if q.strip():
+        qs["q"] = q.strip()
+    back_url = "/publish" + (f"?{urlencode(qs)}" if qs else "")
+    return render(
+        request,
+        conn,
+        "publish.html",
+        stats=data["stats"],
+        items=data["items"],
+        filter=data["filter"],
+        q=q,
+        back_url=back_url,
+    )
+
+
+@router.post("/publish/pause")
+def publish_pause(
+    next: str = Form("/publish"),
+    conn: sqlite3.Connection = Conn,
+):
+    publish.pause(conn)
+    return _publish_back(next, "Publishing paused. Queued and running uploads will hold.")
+
+
+@router.post("/publish/resume")
+def publish_resume(
+    next: str = Form("/publish"),
+    conn: sqlite3.Connection = Conn,
+):
+    woken = publish.resume(conn)
+    msg = (
+        f"Publishing resumed; woke {woken} deferred job{'s' if woken != 1 else ''}."
+        if woken
+        else "Publishing resumed."
+    )
+    return _publish_back(next, msg)
+
+
+@router.post("/publish/auto")
+def publish_auto_toggle(
+    enabled: str | None = Form(None),
+    next: str = Form("/publish"),
+    conn: sqlite3.Connection = Conn,
+):
+    if enabled is None:
+        target = not publish.is_auto(conn)
+    else:
+        target = enabled.strip().lower() in ("1", "true", "on", "yes")
+    publish.set_auto(conn, target)
+    return _publish_back(
+        next,
+        "Overnight auto-publish enabled." if target else "Overnight auto-publish disabled.",
+    )
+
+
+@router.post("/publish/settings")
+def publish_settings(
+    strategy: str = Form("c"),
+    max_gb: str = Form(str(publish.DEFAULT_MAX_GB)),
+    next: str = Form("/publish"),
+    conn: sqlite3.Connection = Conn,
+):
+    try:
+        strat = publish.set_strategy(conn, strategy)
+        cap = publish.set_max_gb(conn, float(max_gb))
+    except ValueError as exc:
+        return _publish_back(next, f"Could not save settings: {exc}.")
+    return _publish_back(
+        next, f"Saved publish settings: strategy {strat.upper()}, max {cap:g} GB."
+    )
+
+
+@router.post("/publish/copy/{copy_id}")
+def publish_queue_copy(
+    copy_id: int,
+    next: str = Form("/publish"),
+    conn: sqlite3.Connection = Conn,
+):
+    row = conn.execute(
+        """SELECT c.id, t.title_sq, t.title_en FROM copies c
+           LEFT JOIN titles t ON t.id = c.title_id
+           WHERE c.id = ?""",
+        (copy_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "no such copy")
+    name = row["title_sq"] or row["title_en"] or f"copy #{copy_id}"
+    jid = publish.queue_copy(conn, copy_id, now=True)
+    if jid is None:
+        return _publish_back(next, f"{name} is already queued or running.")
+    note = " (publishing is currently paused)" if publish.is_paused(conn) else ""
+    return _publish_back(next, f"Queued {name} for publishing{note}.")
+
+
+@router.post("/publish/batch")
+def publish_queue_batch(
+    count: int = Form(1),
+    next: str = Form("/publish"),
+    conn: sqlite3.Connection = Conn,
+):
+    if count <= 0:
+        return _publish_back(next, "Batch size must be positive.")
+    ids = publish.queue_batch(conn, min(count, 100), now=True)
+    if not ids:
+        return _publish_back(next, "No unpublished copies available to queue.")
+    note = " (publishing is currently paused)" if publish.is_paused(conn) else ""
+    return _publish_back(
+        next, f"Queued {len(ids)} cop{'y' if len(ids) == 1 else 'ies'} for publishing{note}."
+    )
+
+
+@router.post("/publish/clear-queue")
+def publish_clear_queue(
+    next: str = Form("/publish"),
+    conn: sqlite3.Connection = Conn,
+):
+    n = publish.clear_queue(conn)
+    msg = (
+        f"Cleared {n} queued publish job{'s' if n != 1 else ''}."
+        if n
+        else "Publish queue was already empty."
+    )
+    return _publish_back(next, msg)
+
+
+@router.post("/publish/export")
+def publish_export_catalog(
+    request: Request,
+    next: str = Form("/publish"),
+    conn: sqlite3.Connection = Conn,
+):
+    settings = request.app.state.settings
+    if settings.publish_out_dir is None:
+        return _publish_back(next, "PUBLISH_OUT_DIR is not configured.")
+    cat = publish.export_catalog(conn, settings, out_dir=settings.publish_out_dir)
+    dubs = sum(len(m["dubs"]) for m in cat["movies"])
+    return _publish_back(
+        next,
+        f"Exported {len(cat['movies'])} movies ({dubs} dubs) to catalog.json.",
+    )

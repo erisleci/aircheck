@@ -190,6 +190,21 @@ def segment_length(path: Path) -> float | None:
         return None
 
 
+def segment_bounds(path: Path) -> tuple[float, float] | None:
+    """(start_time, duration) in seconds from a segment's MPEG-TS timestamps, or None."""
+    try:
+        p = subprocess.run(
+            [FFPROBE, "-v", "error", "-show_entries", "format=start_time,duration",
+             "-of", "default=noprint_wrappers=1", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )  # fmt: skip
+        vals = dict(line.split("=", 1) for line in p.stdout.splitlines() if "=" in line)
+        start, dur = float(vals["start_time"]), float(vals["duration"])
+        return (start, dur) if dur > 0 else None
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+        return None
+
+
 def _best_offset(a: list[int], b: list[int], max_items: int) -> int | None:
     """The shift (in fingerprint items) at which b matches a best (a[i] ~ b[i + k]), or
     None when nothing matches: the mean bit difference stays near random (16 of 32)."""

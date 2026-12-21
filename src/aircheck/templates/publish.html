@@ -1,0 +1,233 @@
+{% extends "base.html" %}
+{% block title %}Publish{% endblock %}
+{% block body %}
+<style>
+.pub-head { display: flex; gap: 14px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; margin-bottom: 14px; }
+.pub-head .sub { margin-bottom: 0; }
+.pub-warn { border-left-color: var(--warn); }
+.pub-bad { border-left-color: var(--bad); }
+.pub-controls { padding: 14px; margin-bottom: 18px; display: flex; flex-direction: column; gap: 12px; }
+.pub-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.pub-group { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.pub-settings { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding-top: 10px; border-top: 1px solid var(--line); }
+.pub-settings label { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); }
+.pub-settings select { font: inherit; font-size: 14px; padding: 6px 10px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+.pub-settings input[type=number] { width: 96px; }
+.pub-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.bar > span.warn { background: var(--warn); }
+.bar > span.bad { background: var(--bad); }
+.pub-key { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+</style>
+
+<div class="pub-head">
+  <div>
+    <h1>Publish</h1>
+    <p class="sub">Transcode or remux movie copies to faststart MP4, upload to object storage, and export <code>catalog.json</code>.</p>
+  </div>
+  <div class="actions">
+    {% if stats.paused %}
+    <form class="inline" method="post" action="/publish/resume">
+      <input type="hidden" name="next" value="{{ back_url }}">
+      <button class="primary">Resume publishing</button>
+    </form>
+    {% else %}
+    <form class="inline" method="post" action="/publish/pause">
+      <input type="hidden" name="next" value="{{ back_url }}">
+      <button>Pause publishing</button>
+    </form>
+    {% endif %}
+    <form class="inline" method="post" action="/publish/auto">
+      <input type="hidden" name="next" value="{{ back_url }}">
+      <input type="hidden" name="enabled" value="{{ '0' if stats.auto else '1' }}">
+      <button class="{{ 'primary' if not stats.auto }}">{{ 'Turn off overnight auto' if stats.auto else 'Turn on overnight auto' }}</button>
+    </form>
+  </div>
+</div>
+
+{% if stats.paused %}
+<div class="msg pub-warn">
+  <b>Publishing is paused.</b> Queued and running publish jobs are held until you resume.
+</div>
+{% endif %}
+
+{% if stats.over_cap %}
+<div class="msg pub-bad">
+  <b>Storage cap reached</b> ({{ '%.2f' % stats.used_gb }} GB / {{ '%g' % stats.max_gb }} GB). New uploads are blocked until you raise the cap.
+</div>
+{% endif %}
+
+{% for rj in stats.running_jobs %}
+<div class="msg">
+  <div>
+    <b>{{ rj.stage_label }}:</b> {{ rj.title }}
+    {% if rj.progress_text %} · <span class="num">{{ rj.progress_text }}</span>{% endif %}
+    {% if rj.started_at %}<span class="muted small"> · started {{ when(rj.started_at) }}</span>{% endif %}
+  </div>
+  {% if rj.progress and rj.progress.pct is defined %}
+  <div class="bar"><span style="width:{{ rj.progress.pct }}%"></span></div>
+  {% else %}
+  <div class="bar busy"><span></span></div>
+  {% endif %}
+</div>
+{% endfor %}
+
+<div class="pub-stats">
+  <div class="card stat">
+    <div class="n">{{ stats.published_movies }} <span class="muted small" style="font-weight:400">/ {{ stats.total_movies }} movies</span></div>
+    <div class="l">{{ stats.published_copies }} / {{ stats.total_copies }} copies published</div>
+  </div>
+  <div class="card stat">
+    <div class="n">{{ '%.2f' % stats.used_gb }} <span class="muted small" style="font-weight:400">/ {{ '%g' % stats.max_gb }} GB</span></div>
+    <div class="bar"><span class="{{ 'bad' if stats.over_cap else ('warn' if stats.cap_pct >= 85 else '') }}" style="width:{{ '%.1f' % stats.cap_pct }}%"></span></div>
+    <div class="l num">~${{ '%.2f' % stats.est_monthly_usd }}/mo <span class="muted">(cap ${{ '%.2f' % stats.max_monthly_usd }}/mo @ $0.0185/GB)</span></div>
+  </div>
+  <div class="card stat">
+    <div class="n">
+      {% if stats.running_jobs %}{{ stats.running_jobs | length }} running{% else %}Idle{% endif %}
+      {% if stats.queued_count %} <span class="muted small" style="font-weight:400">· {{ stats.queued_count }} queued</span>{% endif %}
+    </div>
+    <div class="l">
+      {% if stats.paused %}<span class="h-bad">Paused</span>{% elif stats.running_jobs %}{% for rj in stats.running_jobs %}{% if not loop.first %} · {% endif %}{{ rj.progress_text or rj.stage_label }}{% endfor %}{% elif stats.queued_count %}Waiting in publish queue{% else %}No jobs queued{% endif %}
+      {% if stats.queued_upload_count %} · {{ stats.queued_upload_count }} ready to upload{% endif %}
+      {% if stats.failed_count %} · <span class="h-bad">{{ stats.failed_count }} failed</span>{% endif %}
+    </div>
+  </div>
+  <div class="card stat">
+    <div class="n">
+      <span class="pill {{ 'on' if stats.auto }}">{{ 'Auto on' if stats.auto else 'Auto off' }}</span>
+      <span class="pill">Strategy {{ stats.strategy | upper }}</span>
+    </div>
+    <div class="l" style="margin-top:6px">
+      Night window {{ stats.window_text }} ·
+      {% if stats.window_open %}<span class="h-ok">open now</span>{% elif stats.next_window_ts %}opens {{ when(stats.next_window_ts) }}{% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="card pub-controls">
+  <div class="pub-bar">
+    <div class="pub-group">
+      <span class="small muted">Publish next batch (now):</span>
+      {% for n in (1, 5, 10) %}
+      <form class="inline" method="post" action="/publish/batch">
+        <input type="hidden" name="count" value="{{ n }}">
+        <input type="hidden" name="next" value="{{ back_url }}">
+        <button>+{{ n }}</button>
+      </form>
+      {% endfor %}
+    </div>
+    <div class="pub-group">
+      <form class="inline" method="post" action="/publish/clear-queue">
+        <input type="hidden" name="next" value="{{ back_url }}">
+        <button class="danger" {{ 'disabled' if not stats.queued_count }}>Clear queue{% if stats.queued_count %} ({{ stats.queued_count }}){% endif %}</button>
+      </form>
+      {% if stats.out_dir %}
+      <form class="inline" method="post" action="/publish/export">
+        <input type="hidden" name="next" value="{{ back_url }}">
+        <button title="Write catalog.json to {{ stats.out_dir }}">Export catalog.json</button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+
+  <form class="pub-settings" method="post" action="/publish/settings">
+    <input type="hidden" name="next" value="{{ back_url }}">
+    <label>
+      Strategy
+      <select name="strategy">
+        <option value="c" {{ 'selected' if stats.strategy == 'c' }}>C — balanced (1600k / 1200k / 800k)</option>
+        <option value="e" {{ 'selected' if stats.strategy == 'e' }}>E — tighter cap (1500k / 1000k / 700k)</option>
+      </select>
+    </label>
+    <label>
+      Max storage (GB)
+      <input type="number" name="max_gb" min="0" step="any" value="{{ '%g' % stats.max_gb }}">
+    </label>
+    <button>Save settings</button>
+  </form>
+</div>
+
+<div class="filters">
+  {% set q_qs = '&q=' ~ (q | urlencode) if q.strip() else '' %}
+  <a class="{{ 'on' if filter == 'all' }}" href="/publish?filter=all{{ q_qs }}">All · {{ stats.total_copies }}</a>
+  <a class="{{ 'on' if filter == 'unpublished' }}" href="/publish?filter=unpublished{{ q_qs }}">Unpublished · {{ stats.unpublished_copies }}</a>
+  <a class="{{ 'on' if filter == 'published' }}" href="/publish?filter=published{{ q_qs }}">Published · {{ stats.published_copies }}</a>
+</div>
+
+<form class="search" method="get" action="/publish">
+  <input type="hidden" name="filter" value="{{ filter }}">
+  <input type="search" name="q" value="{{ q }}" placeholder="Filter by title, studio, or year…">
+  <button>Search</button>
+  {% if q %}<a class="btn" href="/publish?filter={{ filter }}">Clear</a>{% endif %}
+</form>
+
+<div class="card">
+<table class="hist">
+  <tr>
+    <th>Movie</th>
+    <th>Year</th>
+    <th>Dub studio</th>
+    <th class="wide">Res</th>
+    <th class="r wide">Source</th>
+    <th>Status</th>
+    <th class="r">Action</th>
+  </tr>
+{% for item in items %}
+  <tr>
+    <td>
+      <div class="title"><a href="/copies/{{ item.copy_id }}">{{ item.display_title }}</a></div>
+      {% if item.title_sq and item.title_en and item.title_sq != item.title_en %}
+      <div class="small muted">{{ item.title_en }}</div>
+      {% endif %}
+    </td>
+    <td class="small num">{{ item.year or '—' }}</td>
+    <td class="small">{{ item.studio }}</td>
+    <td class="small num wide">{{ item.resolution or '—' }}</td>
+    <td class="small num r wide">{{ item.size_bytes | size or '—' }}</td>
+    <td class="small">
+      {% if item.status == 'running' %}
+        <span class="pill on">Running</span>
+        {% if item.job and item.job.progress_text %}
+        <div class="muted num">{{ item.job.progress_text }}</div>
+        {% endif %}
+      {% elif item.status == 'queued' %}
+        <span class="pill">{{ 'Paused' if stats.paused else 'Queued' }}</span>
+        {% if item.job and item.job.progress_text %}
+        <div class="muted">{{ item.job.progress_text }}</div>
+        {% elif item.job and item.job.run_after > now_ts %}
+        <div class="muted">for {{ when(item.job.run_after) }}</div>
+        {% endif %}
+      {% elif item.status == 'published' %}
+        <div>
+          <span class="pill on">Published</span>
+          {% if item.output_size %}<span class="num">{{ item.output_size | size }}</span>{% endif %}
+          · <a href="{{ item.public_url }}" target="_blank" rel="noopener">Open ↗</a>
+        </div>
+        {% if item.r2_key %}<div class="pub-key">{{ item.r2_key }}</div>{% endif %}
+      {% elif item.status == 'failed' %}
+        <span class="pill h-bad">Failed</span>
+        {% if item.job and item.job.last_error %}
+        <div class="h-bad" style="max-width:260px;overflow-wrap:anywhere">{{ item.job.last_error[:140] }}</div>
+        {% endif %}
+      {% else %}
+        <span class="muted">Unpublished</span>
+      {% endif %}
+    </td>
+    <td class="r">
+      {% if item.status in ('running', 'queued') %}
+        <button disabled>{{ 'Running…' if item.status == 'running' else 'Queued' }}</button>
+      {% else %}
+        <form class="inline" method="post" action="/publish/copy/{{ item.copy_id }}">
+          <input type="hidden" name="next" value="{{ back_url }}">
+          <button class="{{ 'primary' if not item.published }}">{{ 'Re-publish' if item.published else 'Publish' }}</button>
+        </form>
+      {% endif %}
+    </td>
+  </tr>
+{% else %}
+  <tr><td colspan="7" class="empty">No matching movie copies.</td></tr>
+{% endfor %}
+</table>
+</div>
+{% endblock %}

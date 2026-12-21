@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import httpx
@@ -962,3 +963,286 @@ def test_stuck_unknown_verifies_on_the_whole_unknown_stretch(tmp_path: Path):
     assert out.title == "The Emperor's New Clothes"
     assert seen and seen[0].name == f"{t0 + 600}-verify.jpg" and seen[0].stat().st_size > 1000
     conn.close()
+
+
+def test_watch_airing_titles_link_to_copy_or_tmdb(tmp_path: Path):
+    """There is no per-title page: an owned film links to its copy, any other to TMDB."""
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as client:
+        conn = app.state.db
+        sid = _add_source(conn, "tuner3")
+        with conn:
+            wid = conn.execute(
+                """INSERT INTO stream_watches (source_id, channel_key, stream_name, stream_url)
+                   VALUES (?, 'kids', 'Kids', 'http://tuner.local/live/3.ts')""",
+                (sid,),
+            ).lastrowid
+            owned = conn.execute(
+                "INSERT INTO titles (kind, tmdb_id, title_en, year) "
+                "VALUES ('movie', 862, 'Toy Story', 1995)"
+            ).lastrowid
+            copy_id = conn.execute(
+                """INSERT INTO copies (title_id, dub_label, path, source_kind, health, height)
+                   VALUES (?, 'unknown', ?, 'iptv', 'ok', 1080)""",
+                (owned, str(tmp_path / "t.mkv")),
+            ).lastrowid
+            not_owned = conn.execute(
+                "INSERT INTO titles (kind, tmdb_id, title_en, year) "
+                "VALUES ('movie', 808, 'Shrek', 2001)"
+            ).lastrowid
+            for title_id, tmdb_id, name, start in (
+                (owned, 862, "Toy Story", 1000),
+                (not_owned, None, "Shrek", 2000),
+                (None, None, "Mystery", 3000),
+            ):
+                conn.execute(
+                    """INSERT INTO watch_airings (watch_id, status, tmdb_id, title_id,
+                           detected_title, kind, started_at, last_seen_at)
+                       VALUES (?, 'skipped', ?, ?, ?, 'movie', ?, ?)""",
+                    (wid, tmdb_id, title_id, name, start, start + 600),
+                )
+        page = client.get("/watch").text
+        assert "/titles/" not in page
+        assert f'href="/copies/{copy_id}"' in page
+        assert 'href="https://www.themoviedb.org/movie/808"' in page
+        assert "<b>Mystery</b>" in page
+
+
+def _segs(folder: Path, starts: list[int]) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    for ts in starts:
+        (folder / f"{ts}.ts").write_bytes(b"\x47" * 188)
+
+
+def test_live_playlist_slides_and_detects_pts_discontinuities(tmp_path: Path, monkeypatch):
+    bounds: dict[str, tuple[float, float]] = {
+        "1000.ts": (1.4, 60.0),
+        "1060.ts": (61.4, 60.0),
+        "1120.ts": (121.4, 60.0),
+        "1180.ts": (181.4, 60.0),
+        "1240.ts": (241.4, 12.0),  # cut short by a restart
+        # Capture restarted only 2 s later: wall clock looks continuous, PTS resets to 1.4.
+        "1254.ts": (1.4, 60.0),
+        # Initial stream pre-buffer burst delivered 60 s in 30 s of wall time: PTS is continuous.
+        "1284.ts": (61.4, 60.0),
+        "1344.ts": (121.4, 60.0),
+    }
+    monkeypatch.setattr(recorder, "segment_bounds", lambda p: bounds.get(p.name))
+    monkeypatch.setattr(watch, "_live_seq", {})
+    monkeypatch.setattr(watch, "_live_bounds", {})
+    monkeypatch.setattr(watch, "_live_target_dur", {})
+    seg = tmp_path / "segments"
+    assert watch.live_playlist(seg, 9) is None
+    _segs(seg, [1000])  # still being written
+    assert watch.live_playlist(seg, 9) is None
+
+    _segs(seg, [1060, 1120, 1180])
+    text = watch.live_playlist(seg, 9, window=2)
+    assert "#EXT-X-MEDIA-SEQUENCE:0" in text
+    assert "live/1060.ts" in text and "live/1120.ts" in text
+    assert "1180.ts" not in text  # the newest file is still growing
+    assert "1000.ts" not in text  # outside the window
+    assert "#EXT-X-TARGETDURATION:65" in text
+
+    # One more minute: the window slides and numbering carries on from the last reload.
+    _segs(seg, [1240])
+    text = watch.live_playlist(seg, 9, window=2)
+    assert "#EXT-X-MEDIA-SEQUENCE:1" in text
+    assert text.index("live/1120.ts") < text.index("live/1180.ts")
+    assert "#EXT-X-DISCONTINUITY\n" not in text
+
+    # Fast restart (1240 -> 1254) resets PTS so it MUST emit #EXT-X-DISCONTINUITY,
+    # while the burst segment (1254 -> 1284, 30 s wall time, continuous PTS) MUST NOT.
+    _segs(seg, [1254, 1284, 1344])
+    text = watch.live_playlist(seg, 9, window=3)
+    assert "#EXT-X-DISCONTINUITY\n#EXTINF:60.000,\nlive/1254.ts" in text
+    assert "#EXT-X-DISCONTINUITY\n#EXTINF:60.000,\nlive/1284.ts" not in text
+    assert "#EXT-X-DISCONTINUITY-SEQUENCE:0" in text
+
+    # Sliding past the discontinuity increments DISCONTINUITY-SEQUENCE.
+    text = watch.live_playlist(seg, 9, window=2)
+    assert "live/1254.ts" in text and "live/1284.ts" in text
+    assert "#EXT-X-DISCONTINUITY-SEQUENCE:1" in text
+    assert "#EXT-X-MEDIA-SEQUENCE:4" in text
+
+    # Stale buffer (capture stopped > 5 min ago) returns None.
+    assert watch.live_playlist(seg, 9, now=time.time() + watch.LIVE_STALE_S + 10) is None
+
+
+def test_live_playlist_handles_deleted_middle_segment(tmp_path: Path, monkeypatch):
+    bounds = {f"{1000 + i * 60}.ts": (1.4 + i * 60.0, 60.0) for i in range(6)}
+    monkeypatch.setattr(recorder, "segment_bounds", lambda p: bounds.get(p.name))
+    monkeypatch.setattr(watch, "_live_seq", {})
+    monkeypatch.setattr(watch, "_live_bounds", {})
+    monkeypatch.setattr(watch, "_live_target_dur", {})
+    seg = tmp_path / "segments"
+    _segs(seg, [1000, 1060, 1120, 1180, 1240])
+    text = watch.live_playlist(seg, 11, window=4)
+    assert "#EXT-X-MEDIA-SEQUENCE:0" in text
+    # Delete a previously served middle segment: emitted list keeps only the contiguous tail.
+    (seg / "1060.ts").unlink()
+    text = watch.live_playlist(seg, 11, window=4)
+    assert "1000.ts" not in text and "1060.ts" not in text
+    assert "live/1120.ts" in text and "live/1180.ts" in text
+    assert "#EXT-X-MEDIA-SEQUENCE:2" in text
+
+
+def test_watch_live_routes_serve_the_buffer(tmp_path: Path, monkeypatch):
+    bounds = {"5000.ts": (1.4, 60.0), "5060.ts": (61.4, 60.0), "5120.ts": (121.4, 60.0)}
+    monkeypatch.setattr(recorder, "segment_bounds", lambda p: bounds.get(p.name))
+    monkeypatch.setattr(watch, "_live_seq", {})
+    monkeypatch.setattr(watch, "_live_bounds", {})
+    monkeypatch.setattr(watch, "_live_target_dur", {})
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as client:
+        assert client.get("/watch/7/live.m3u8").status_code == 404
+        _segs(watch.watch_segments_dir(s, 7), [5000, 5060, 5120])
+        r = client.get("/watch/7/live.m3u8")
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("application/vnd.apple.mpegurl")
+        assert r.headers["cache-control"] == "no-store"
+        assert "live/5000.ts" in r.text and "live/5060.ts" in r.text
+        head_pl = client.head("/watch/7/live.m3u8")
+        assert head_pl.status_code == 200 and head_pl.text == ""
+        seg = client.get("/watch/7/live/5060.ts")
+        assert seg.status_code == 200 and seg.headers["content-type"] == "video/mp2t"
+        assert client.head("/watch/7/live/5060.ts").status_code == 200
+        assert client.get("/watch/7/live/9999.ts").status_code == 404
+        assert client.get("/watch/7/live/..%2Fx.ts").status_code == 404
+
+
+def test_continuity_keeps_an_unidentified_film_open(tmp_path: Path):
+    """Unknown probes inside an open film are compared with the film's own earlier frames;
+    a confident "same programme" keeps it open past the ad-break limit without counting
+    as an identification, and a "no" lets it close as before."""
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+    sid = _add_source(conn, "dedicated")
+    wid = watch.create_watch(
+        conn, source_id=sid, stream_name="E KIDS", stream_url="http://example.invalid/live/1.ts"
+    )
+
+    def w():
+        return conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+
+    t0 = 1_700_000_000
+    seg_dir = watch.watch_segments_dir(s, wid)
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    for i in (0, 1, 30, 31):
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=5:duration=3,hue=h={i * 9}",
+                "-c:v", "mpeg2video", "-f", "mpegts", str(seg_dir / f"{t0 + i * 60}.ts"),
+            ],
+            check=True,
+            timeout=30,
+        )  # fmt: skip
+
+    film = watch.ProbeResult(
+        kind="movie", title="The Trojan Dog", year=1999, tmdb_id=124154, confidence="medium",
+        wanted=True,
+    )
+    cur = watch.apply_probe(conn, s, w(), film, seg_ts=t0, seg_end_ts=t0 + 120, now=t0 + 140)
+    assert cur is not None
+
+    sheet = watch.watch_sheets_dir(s, wid) / f"{t0 + 1900}.jpg"
+    built = watch.build_contact_sheet(
+        [seg_dir / f"{t0 + 1800}.ts", seg_dir / f"{t0 + 1860}.ts"], sheet
+    )
+    assert built is not None
+
+    class FakeDetector:
+        def __init__(self, answer: watch.ContinuityResult):
+            self.answer = answer
+            self.seen: list[Path] = []
+
+        def __call__(self, p: Path) -> watch.ProbeResult:  # pragma: no cover - unused
+            raise AssertionError("identification is not asked here")
+
+        def same_programme(self, p: Path) -> watch.ContinuityResult:
+            self.seen.append(p)
+            return self.answer
+
+    yes = FakeDetector(watch.ContinuityResult(True, "high", "same mice and cats"))
+    unk = watch.ProbeResult(kind="unknown", confidence="low", reasoning="clothed mice")
+    out = watch.check_continuity(conn, w(), unk, built[0], seg_dir, yes, t0 + 1900)
+    assert out.continues is True
+    assert "same as The Trojan Dog" in out.reasoning
+    stacked = yes.seen[0]
+    assert stacked.name == f"{t0 + 1900}-continuity.jpg" and stacked.stat().st_size > 1000
+
+    # 25 min of unknowns (past MAX_AD_BREAK_S), each matched by the continuity check.
+    for k in range(6):
+        ts = t0 + 300 + k * 300
+        probe = watch.ProbeResult(kind="unknown", confidence="low", continues=True)
+        cur = watch.apply_probe(conn, s, w(), probe, seg_ts=ts, seg_end_ts=ts + 120, now=ts + 140)
+    assert cur is not None and cur["status"] == "watching"
+    assert cur["probes"] == 1 and cur["confidence"] == "medium"
+    assert cur["last_seen_at"] == t0 + 300 + 5 * 300 + 120
+    hits = conn.execute(
+        "SELECT COUNT(*) FROM watch_probes WHERE airing_id = ? AND kind = 'unknown'", (cur["id"],)
+    ).fetchone()[0]
+    assert hits == 6
+
+    # A "no" (or a low-confidence yes) does not keep it open.
+    for answer in (
+        watch.ContinuityResult(False, "high", "different characters"),
+        watch.ContinuityResult(True, "low", "hard to tell"),
+    ):
+        p = watch.ProbeResult(kind="unknown", confidence="low")
+        det = FakeDetector(answer)
+        out = watch.check_continuity(conn, w(), p, built[0], seg_dir, det, t0 + 1900)
+        assert out.continues is False
+
+    # Not asked: past the run cap, for non-unknown probes, or for plain-callable detectors.
+    capped = FakeDetector(watch.ContinuityResult(True, "high", ""))
+    late = t0 + watch.CONTINUITY_MAX_RUN_S + 60
+    p = watch.ProbeResult(kind="unknown", confidence="low")
+    assert watch.check_continuity(conn, w(), p, built[0], seg_dir, capped, late).continues is False
+    promo = watch.ProbeResult(kind="promo", confidence="high")
+    assert watch.check_continuity(conn, w(), promo, built[0], seg_dir, capped, t0 + 1900) is promo
+    assert not capped.seen
+    p = watch.ProbeResult(kind="unknown", confidence="low")
+    assert watch.check_continuity(conn, w(), p, built[0], seg_dir, lambda x: p, t0 + 1900) is p
+
+    # Without continuity, misses past MAX_AD_BREAK_S close the film at the last sighting.
+    for k in range(6):
+        ts = t0 + 2100 + k * 240
+        probe = watch.ProbeResult(kind="unknown", confidence="low")
+        watch.apply_probe(conn, s, w(), probe, seg_ts=ts, seg_end_ts=ts + 120, now=ts + 140)
+    row = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (cur["id"],)).fetchone()
+    assert row["status"] != "watching"
+    assert row["ended_at"] >= t0 + 1920
+    conn.close()
+
+
+def test_gemini_and_fallback_continuity_question(tmp_path: Path):
+    sheet = tmp_path / "sheet.jpg"
+    sheet.write_bytes(b"\xff\xd8\xff\xd9")
+    asked: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        asked.append(body)
+        if "gemini-bad" in str(request.url):
+            return httpx.Response(503)
+        text = json.dumps({"same": True, "confidence": "medium", "reasoning": "same mice"})
+        return httpx.Response(
+            200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]}
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    bad = watch.GeminiDetector("k", "gemini-bad", client=client, max_retries=1)
+    good = watch.GeminiDetector("k", "gemini-good", client=client)
+    res = watch.FallbackDetector([bad, good]).same_programme(sheet)
+    assert res == watch.ContinuityResult(True, "medium", "same mice")
+    cfg = asked[-1]["generationConfig"]
+    assert cfg["responseSchema"] == watch.CONTINUITY_SCHEMA
+    assert "BOTTOM" in asked[-1]["contents"][0]["parts"][0]["text"]
+    assert watch.parse_continuity_json('{"same": "yes", "confidence": "x"}') == (
+        watch.ContinuityResult(False, "low", "")
+    )

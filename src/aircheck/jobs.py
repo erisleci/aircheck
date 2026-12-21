@@ -49,8 +49,15 @@ def pending(conn: sqlite3.Connection, type_: str, key: str, value: str) -> bool:
     return row is not None
 
 
-def recover(conn: sqlite3.Connection) -> int:
+def recover(conn: sqlite3.Connection, types: list[str] | None = None) -> int:
     with conn:
+        if types:
+            placeholders = ",".join("?" * len(types))
+            return conn.execute(
+                f"UPDATE jobs SET status = 'queued', updated_at = unixepoch()"
+                f" WHERE status = 'running' AND type IN ({placeholders})",
+                types,
+            ).rowcount
         return conn.execute(
             "UPDATE jobs SET status = 'queued', updated_at = unixepoch() WHERE status = 'running'"
         ).rowcount
@@ -142,8 +149,9 @@ class Worker(threading.Thread):
         connect: Callable[[], sqlite3.Connection],
         handlers: Callable[[sqlite3.Connection], dict[str, Handler]],
         idle_s: float = 5.0,
+        name: str = "aircheck-worker",
     ):
-        super().__init__(name="aircheck-worker", daemon=True)
+        super().__init__(name=name, daemon=True)
         self._connect = connect
         self._handlers = handlers
         self._idle_s = idle_s
@@ -152,7 +160,7 @@ class Worker(threading.Thread):
     def run(self) -> None:
         conn = self._connect()
         handlers = self._handlers(conn)
-        n = recover(conn)
+        n = recover(conn, list(handlers))
         if n:
             log.info("requeued %d interrupted jobs", n)
         while not self.stop_event.is_set():

@@ -176,7 +176,11 @@ def _one_per_person(actors: list[tuple[str, str | None, str | None]]):
     """One entry per voice, their roles joined: 'Role A / Role B'."""
     by: dict[str, list] = {}
     for name, role, photo in actors:
-        e = by.setdefault(name, [name, [], photo])
+        clean = re.sub(r"[\u200b-\u200d\ufeff]", "", name).strip()
+        key = normalize(clean) or clean.casefold()
+        e = by.setdefault(key, [clean, [], photo])
+        if clean != e[0] and not clean.isascii() and e[0].isascii():
+            e[0] = clean
         if role and role not in e[1]:
             e[1].append(role)
         e[2] = e[2] or photo

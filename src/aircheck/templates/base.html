@@ -126,11 +126,13 @@ table.hist td.r, table.hist th.r { text-align: right; white-space: nowrap; }
       ("Catalog", "/", ["/copies"], counts.films, False),
       ("Shows", "/shows", ["/shows"], counts.following, False),
       ("Archive", "/archive", ["/archive"], None, False),
+      ("Publish", "/publish", ["/publish"], counts.publish_active, False),
     ]),
     ("To do", [
       ("Review", "/review", ["/review", "/match"], counts.review, True),
       ("Trim", "/trim", ["/trim"], counts.trim, True),
       ("Episodes", "/episodes", ["/episodes"], counts.episodes, True),
+      ("Voices", "/voice", ["/voice"], counts.voices, False),
     ]),
     ("Downloads", [
       ("Queue", "/downloads", ["/downloads"], counts.failed or counts.queued, counts.failed > 0),
@@ -162,6 +164,7 @@ table.hist td.r, table.hist th.r { text-align: right; white-space: nowrap; }
     {%- endfor %}
     <a class="sec {{ 'on' if navns.active == name }} {{ 'end' if name == 'System' }}" href="{{ navns.first or pages[0][1] }}">{{ name }}
       {%- if name == 'TV' and counts.recording %} <span class="badge hot">● rec</span>
+      {%- elif name == 'Library' and counts.publish_active %} <span class="badge">{{ counts.publish_active }}</span>
       {%- elif navns.hot %} <span class="badge hot">{{ navns.hot }}</span>{% endif %}</a>
   {%- endfor %}
   </div>
@@ -170,7 +173,7 @@ table.hist td.r, table.hist th.r { text-align: right; white-space: nowrap; }
     {%- for label, link, prefixes, n, hot in pages %}
       {%- set navns.on = here == link -%}
       {%- for pre in prefixes -%}{%- if here.startswith(pre) -%}{%- set navns.on = True -%}{%- endif -%}{%- endfor %}
-    <a class="{{ 'on' if navns.on }}" href="{{ link }}">{{ label }}{% if n %} <span class="{{ 'badge hot' if hot else 'n' }}">{{ n }}</span>{% endif %}</a>
+    <a class="{{ 'on' if navns.on }}" href="{{ link }}">{{ label }}{% if n %} <span class="{{ 'badge hot' if hot else ('badge' if link == '/publish' else 'n') }}">{{ n }}</span>{% endif %}</a>
     {%- endfor %}
   </div>
   {%- endfor %}

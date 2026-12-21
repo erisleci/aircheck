@@ -49,10 +49,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # "repeat" marks it as the app's own job, kept off the Downloads page's list.
             if not jobs.pending(conn, "rename", "repeat", True):
                 jobs.enqueue(conn, "rename", {"repeat": True})
+            # Re-enroll and score voiceprints once a day, only when models are already present.
+            if settings.voice_enabled:
+                from . import voice
+
+                if not voice.missing_models(settings.models_dir) and not jobs.pending(
+                    conn, "voice_enroll", "repeat", True
+                ):
+                    jobs.enqueue(conn, "voice_enroll", {"repeat": True}, delay_s=3600)
+            # Overnight auto-publish checks periodically and queues one movie copy at a time.
+            if not jobs.pending(conn, "publish_auto", "repeat", True):
+                jobs.enqueue(conn, "publish_auto", {"repeat": True}, delay_s=60)
             app.state.recorder = Recorder(settings, connect)
             app.state.watcher = Watcher(settings, connect)
             threads = [
-                Worker(connect, services.job_handlers(settings)),
+                Worker(
+                    connect,
+                    services.job_handlers(
+                        settings, exclude=("publish", "publish_auto", "publish_upload")
+                    ),
+                    name="aircheck-worker",
+                ),
+                Worker(
+                    connect,
+                    services.job_handlers(settings, only=("publish", "publish_auto")),
+                    name="aircheck-publish-encode",
+                ),
+                Worker(
+                    connect,
+                    services.job_handlers(settings, only=("publish_upload",)),
+                    name="aircheck-publish-upload",
+                ),
                 InboxWatcher(settings, connect),
                 app.state.recorder,
                 app.state.watcher,

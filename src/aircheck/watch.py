@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -34,6 +35,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 import numpy as np
@@ -82,6 +84,11 @@ CONFIRM_S = 180  # fast follow-up when confirming a possible switch or ad break
 TIGHTEN_AFTER_S = 75 * 60  # tighten back to base interval near a wanted film's end
 CONTINUITY_WINDOW_S = 65 * 60  # supply active-film context during first 65 min of a film
 IDLE_BACKOFF_S = 10 * 60  # relax slightly during long non-movie stretches
+# An "unknown" probe inside an open film is compared with the film's last identifying
+# sheet ("same programme?"). A confident yes keeps the film open without counting as an
+# identification. Capped so a sequel with the same characters can't merge into it.
+CONTINUITY_MAX_RUN_S = 150 * 60
+CONTINUITY_SHEET_W = 968  # both halves are scaled to this width before stacking
 VALID_KINDS = ("movie", "episode", "promo", "blank", "unknown")
 VALID_CONF = ("high", "medium", "low")
 
@@ -112,6 +119,47 @@ Identify what is currently airing and return JSON matching the schema:
 - reasoning: 1-2 short sentences describing the visual cues (characters, setting, art style,
   or visible text) that identify it.
 """
+
+CONTINUITY_PROMPT = """\
+These frames come from one live TV broadcast channel. Ignore any channel logo or
+watermark in the corners.
+- The TOP half (above the white bar) shows frames the channel aired a few minutes ago,
+  from a programme identified then.
+- The BOTTOM half shows frames airing now.
+
+Decide whether the BOTTOM frames are still the SAME programme as the TOP frames: the same
+production, with the same characters, character designs and art style, possibly in a
+later scene. Answer same=false if the bottom shows a different film or show (even a
+similar-looking one), commercials, channel idents or bumpers, a blank screen, or the
+opening title card of a new programme. Closing credits of the top programme count as the
+same programme.
+
+Return JSON matching the schema:
+- same: true or false.
+- confidence: "high", "medium", or "low".
+- reasoning: 1 short sentence naming the cues you compared.
+"""
+
+CONTINUITY_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "same": {"type": "BOOLEAN"},
+        "confidence": {"type": "STRING", "enum": list(VALID_CONF)},
+        "reasoning": {"type": "STRING"},
+    },
+    "required": ["same", "confidence", "reasoning"],
+}
+
+OPENAI_CONTINUITY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "same": {"type": "boolean"},
+        "confidence": {"type": "string", "enum": list(VALID_CONF)},
+        "reasoning": {"type": "string"},
+    },
+    "required": ["same", "confidence", "reasoning"],
+    "additionalProperties": False,
+}
 
 RESPONSE_SCHEMA = {
     "type": "OBJECT",
@@ -157,6 +205,27 @@ class ProbeResult:
     wanted_reason: str | None = None
     sheet_path: Path | None = None
     raw_json: str = ""
+    continues: bool = False  # an "unknown" that the continuity check matched to the open film
+
+
+@dataclass
+class ContinuityResult:
+    same: bool
+    confidence: str = "low"
+    reasoning: str = ""
+
+
+def parse_continuity_json(raw: str) -> ContinuityResult:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S).strip()
+    data = json.loads(cleaned)
+    conf = str(data.get("confidence") or "low").casefold().strip()
+    return ContinuityResult(
+        same=data.get("same") is True,
+        confidence=conf if conf in VALID_CONF else "low",
+        reasoning=str(data.get("reasoning") or "").strip(),
+    )
 
 
 FrameDetector = Callable[[Path], ProbeResult]
@@ -359,13 +428,21 @@ class GeminiDetector:
         self._client = client
 
     def __call__(self, sheet: Path, *, context: str | None = None) -> ProbeResult:
+        prompt = f"{PROMPT}\n\n{context}" if context else PROMPT
+        res = parse_detection_json(self._generate(sheet, prompt, RESPONSE_SCHEMA))
+        res.sheet_path = sheet
+        return res
+
+    def same_programme(self, sheet: Path) -> ContinuityResult:
+        return parse_continuity_json(self._generate(sheet, CONTINUITY_PROMPT, CONTINUITY_SCHEMA))
+
+    def _generate(self, sheet: Path, prompt: str, schema: dict) -> str:
         b64 = base64.b64encode(sheet.read_bytes()).decode("ascii")
         url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
-        prompt = f"{PROMPT}\n\n{context}" if context else PROMPT
         gen_cfg: dict = {
             "temperature": 0.1,
             "responseMimeType": "application/json",
-            "responseSchema": RESPONSE_SCHEMA,
+            "responseSchema": schema,
         }
         if self.media_resolution:
             gen_cfg["mediaResolution"] = self.media_resolution
@@ -408,10 +485,7 @@ class GeminiDetector:
         finally:
             if own:
                 client.close()
-        text = _extract_gemini_text(payload)
-        res = parse_detection_json(text)
-        res.sheet_path = sheet
-        return res
+        return _extract_gemini_text(payload)
 
 
 def _extract_gemini_text(payload: dict) -> str:
@@ -491,8 +565,20 @@ class OpenAIDetector:
         return self.api_key
 
     def __call__(self, sheet: Path, *, context: str | None = None) -> ProbeResult:
-        b64 = base64.b64encode(sheet.read_bytes()).decode("ascii")
         prompt = f"{PROMPT}\n\n{context}" if context else PROMPT
+        text = self._respond(sheet, prompt, "channel_probe", OPENAI_RESPONSE_SCHEMA)
+        res = parse_detection_json(text)
+        res.sheet_path = sheet
+        return res
+
+    def same_programme(self, sheet: Path) -> ContinuityResult:
+        text = self._respond(
+            sheet, CONTINUITY_PROMPT, "channel_continuity", OPENAI_CONTINUITY_SCHEMA
+        )
+        return parse_continuity_json(text)
+
+    def _respond(self, sheet: Path, prompt: str, schema_name: str, schema: dict) -> str:
+        b64 = base64.b64encode(sheet.read_bytes()).decode("ascii")
         use_stream = self.store is not None
         body: dict = {
             "model": self.model,
@@ -514,9 +600,9 @@ class OpenAIDetector:
             "text": {
                 "format": {
                     "type": "json_schema",
-                    "name": "channel_probe",
+                    "name": schema_name,
                     "strict": True,
-                    "schema": OPENAI_RESPONSE_SCHEMA,
+                    "schema": schema,
                 }
             },
         }
@@ -560,9 +646,7 @@ class OpenAIDetector:
         finally:
             if own:
                 client.close()
-        res = parse_detection_json(text)
-        res.sheet_path = sheet
-        return res
+        return text
 
 
 def _extract_openai_sse_text(sse: str) -> str:
@@ -619,6 +703,12 @@ class FallbackDetector:
         self._lock = threading.Lock()
 
     def __call__(self, sheet: Path, *, context: str | None = None) -> ProbeResult:
+        return self._chain(lambda det: det(sheet, context=context))
+
+    def same_programme(self, sheet: Path) -> ContinuityResult:
+        return self._chain(lambda det: det.same_programme(sheet))
+
+    def _chain(self, call: Callable[[GeminiDetector | OpenAIDetector], Any]) -> Any:
         now = time.time()
         last_err: Exception | None = None
         with self._lock:
@@ -628,7 +718,7 @@ class FallbackDetector:
             )
         for det in ordered:
             try:
-                res = det(sheet, context=context)
+                res = call(det)
                 with self._lock:
                     self._cooldown.pop(det.model, None)
                 return res
@@ -1192,6 +1282,16 @@ def apply_probe(
         return max(0, seg_ts - int(first_miss))
 
     if probe.kind in ("promo", "blank", "unknown") or not probe.title:
+        if probe.continues:
+            # The continuity check matched these frames to the open film: keep it open,
+            # but don't count an identification (probes/confidence stay as they are).
+            with conn:
+                conn.execute(
+                    "UPDATE watch_airings SET last_seen_at = ? WHERE id = ?",
+                    (max(cur["last_seen_at"], seg_end_ts), cur["id"]),
+                )
+            record_probe(cur["id"])
+            return conn.execute("SELECT * FROM watch_airings WHERE id = ?", (cur["id"],)).fetchone()
         span = miss_span_s()
         record_probe(None)
         if span >= MAX_AD_BREAK_S:
@@ -1400,6 +1500,128 @@ def watch_sheets_dir(settings: Settings, watch_id: int) -> Path:
     return settings.watch_dir / str(watch_id) / "sheets"
 
 
+# ---- live view ------------------------------------------------------------------------
+# The capture already writes the channel as 60 s MPEG-TS segments, which is what HLS
+# plays. Serving the finished ones as a sliding live playlist lets a browser watch the
+# channel a minute or two behind, without opening a second connection to the source.
+
+LIVE_WINDOW = 5  # finished segments in the live playlist
+LIVE_PTS_GAP_S = 2.0  # MPEG-TS timestamp jump that marks a capture restart / discontinuity
+LIVE_WALL_MAX_DRIFT_S = 90  # wall-clock jump that marks a restart even if PTS happens to align
+LIVE_STALE_S = 5 * 60  # stop serving a playlist once the newest file is this old
+LIVE_MIN_TARGET_DURATION = 65  # steady TARGETDURATION floor (avoids bouncing 60->61->64)
+
+_live_lock = threading.Lock()
+_live_bounds: dict[tuple[str, int], tuple[float, float]] = {}
+# watch id -> segment start -> (media sequence, discontinuity sequence, pts_start, duration).
+# Sequence numbers must stay put across playlist reloads; segment names (epoch starts) aren't
+# consecutive.
+_live_seq: dict[int, dict[int, tuple[int, int, float, float]]] = {}
+_live_target_dur: dict[int, int] = {}
+
+
+def _live_probe(path: Path) -> tuple[float, float] | None:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+    key = (str(path), size)
+    with _live_lock:
+        hit = _live_bounds.get(key)
+    if hit is not None:
+        return hit
+    bounds = recorder.segment_bounds(path)
+    if bounds is None:
+        return None
+    with _live_lock:
+        if len(_live_bounds) > 2000:
+            _live_bounds.clear()
+        _live_bounds[key] = bounds
+    return bounds
+
+
+def live_playlist(
+    seg_dir: Path,
+    watch_id: int,
+    *,
+    window: int = LIVE_WINDOW,
+    now: float | None = None,
+) -> str | None:
+    """An HLS live playlist of the newest finished segments, or None if there are none.
+    The newest file is still being written, so it is left out."""
+    all_segs = recorder.segments(seg_dir)
+    if len(all_segs) < 2:
+        return None
+    try:
+        newest_mtime = all_segs[-1][1].stat().st_mtime
+    except OSError:
+        return None
+    if (now if now is not None else time.time()) - newest_mtime > LIVE_STALE_S:
+        return None
+
+    parts: list[tuple[int, Path, float, float]] = []
+    for ts, p in all_segs[:-1][-(window + 2) :]:
+        b = _live_probe(p)
+        if b is not None and b[1] >= 0.5:
+            parts.append((ts, p, b[0], b[1]))
+    parts = parts[-window:]
+    if not parts:
+        return None
+
+    with _live_lock:
+        seqs = _live_seq.setdefault(watch_id, {})
+        last = max(seqs.items(), default=None)
+        for ts, _, start, dur in parts:
+            if ts in seqs:
+                last = (ts, seqs[ts])
+                continue
+            if last is None:
+                seqs[ts] = (0, 0, start, dur)
+            else:
+                prev_ts, (seq, cc, prev_start, prev_dur) = last
+                pts_diff = start - (prev_start + prev_dur)
+                pts_jump = pts_diff < -0.5 or pts_diff > LIVE_PTS_GAP_S
+                wall_jump = ts - prev_ts > prev_dur + LIVE_WALL_MAX_DRIFT_S or ts < prev_ts
+                seqs[ts] = (seq + 1, cc + int(pts_jump or wall_jump), start, dur)
+            last = (ts, seqs[ts])
+
+        # If a previously served segment disappeared from the middle of the window, keep only
+        # the contiguous tail after the hole so media sequence numbers stay consecutive.
+        cut = 0
+        for i in range(1, len(parts)):
+            if seqs[parts[i][0]][0] != seqs[parts[i - 1][0]][0] + 1:
+                cut = i
+        if cut:
+            parts = parts[cut:]
+
+        for ts in [t for t in seqs if t < parts[0][0]]:
+            del seqs[ts]
+
+        seq0, cc0 = seqs[parts[0][0]][:2]
+        needed = max(LIVE_MIN_TARGET_DURATION, *(math.ceil(dur) for _, _, _, dur in parts))
+        target_dur = max(_live_target_dur.get(watch_id, LIVE_MIN_TARGET_DURATION), needed)
+        _live_target_dur[watch_id] = target_dur
+        entries = [(p.name, dur, seqs[ts][1]) for ts, p, _, dur in parts]
+
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        f"#EXT-X-TARGETDURATION:{target_dur}",
+        f"#EXT-X-MEDIA-SEQUENCE:{seq0}",
+        f"#EXT-X-DISCONTINUITY-SEQUENCE:{cc0}",
+    ]
+    prev_cc = cc0
+    for name, dur, cc in entries:
+        if cc != prev_cc:
+            lines.append("#EXT-X-DISCONTINUITY")
+            prev_cc = cc
+        lines.append(f"#EXTINF:{dur:.3f},")
+        lines.append(f"live/{name}")
+    return "\n".join(lines) + "\n"
+
+
 # ---- CRUD helpers ---------------------------------------------------------------------
 
 
@@ -1591,6 +1813,95 @@ def _detect(det: FrameDetector, sheet: Path, context: str | None) -> ProbeResult
     if context and isinstance(det, (GeminiDetector, OpenAIDetector, FallbackDetector)):
         return det(sheet, context=context)
     return det(sheet)
+
+
+def stack_sheets(top: Path, bottom: Path, out: Path) -> Path | None:
+    """Stack two contact sheets vertically (same width, white bar between them)."""
+    w = CONTINUITY_SHEET_W
+    try:
+        subprocess.run(
+            [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+             "-i", str(top), "-i", str(bottom),
+             "-filter_complex",
+             f"[0]scale={w}:-2,pad=iw:ih+16:0:0:color=white[a];[1]scale={w}:-2[b];[a][b]vstack",
+             "-frames:v", "1", "-q:v", "3", str(out)],
+            capture_output=True, check=True, timeout=60,
+        )  # fmt: skip
+    except (subprocess.SubprocessError, OSError) as e:
+        log.warning("watch: failed to stack sheets %s: %s", out.name, e)
+        return None
+    return out if out.exists() else None
+
+
+def _continuity_reference_segments(
+    conn: sqlite3.Connection, seg_dir: Path, airing: sqlite3.Row
+) -> list[Path] | None:
+    """The buffered segments of the open airing's latest identifying probe."""
+    row = conn.execute(
+        """SELECT segment_ts FROM watch_probes
+           WHERE airing_id = ? AND kind IN ('movie', 'episode') AND title IS NOT NULL
+           ORDER BY id DESC LIMIT 1""",
+        (airing["id"],),
+    ).fetchone()
+    if row is None:
+        return None
+    ts = int(row["segment_ts"])
+    # A probe covers its first segment and the one after it.
+    found = [p for s, p in recorder.segments(seg_dir) if ts <= s < ts + 2 * recorder.SEGMENT_S]
+    return found or None
+
+
+def check_continuity(
+    conn: sqlite3.Connection,
+    watch: sqlite3.Row,
+    probe: ProbeResult,
+    sheet: Path,
+    seg_dir: Path,
+    det: FrameDetector,
+    now: int,
+) -> ProbeResult:
+    """For an "unknown" probe while a film is open, ask `det` whether the frames are the
+    same programme as that film's last identified frames (top/bottom on one sheet). It
+    compares pictures, not titles, so a wrong title on the film is not reinforced. A
+    confident yes sets `probe.continues`, which keeps the film open in `apply_probe`.
+    Long unidentifiable stretches (obscure 2D films with no title card in view) would
+    otherwise close the film as an ad break and skip it as too short."""
+    same_fn = getattr(det, "same_programme", None)
+    if probe.kind != "unknown" or same_fn is None or not watch["current_airing_id"]:
+        return probe
+    cur = conn.execute(
+        "SELECT * FROM watch_airings WHERE id = ? AND status = 'watching'",
+        (watch["current_airing_id"],),
+    ).fetchone()
+    if cur is None or cur["kind"] != "movie" or now - cur["started_at"] > CONTINUITY_MAX_RUN_S:
+        return probe
+    ref_segs = _continuity_reference_segments(conn, seg_dir, cur)
+    if not ref_segs:
+        return probe
+    ref = build_contact_sheet(ref_segs, sheet.with_name(f"{now}-ref.jpg"))
+    if ref is None:
+        return probe
+    stacked = stack_sheets(ref[0], sheet, sheet.with_name(f"{now}-continuity.jpg"))
+    if stacked is None:
+        return probe
+    try:
+        res = same_fn(stacked)
+    except Exception as e:  # noqa: BLE001
+        log.warning("watch %s: continuity check failed: %s", watch["stream_name"], e)
+        return probe
+    title = cur["detected_title"] or "the open film"
+    log.info(
+        "watch %s: continuity vs %r -> same=%s (%s)",
+        watch["stream_name"],
+        title,
+        res.same,
+        res.confidence,
+    )
+    verdict = "same as" if res.same else "not"
+    note = f"[continuity: {verdict} {title} ({res.confidence}): {res.reasoning}]"
+    probe.reasoning = f"{probe.reasoning} {note}".strip()
+    probe.continues = res.same and res.confidence in ("high", "medium")
+    return probe
 
 
 class Watcher(threading.Thread):
@@ -1831,6 +2142,7 @@ class Watcher(threading.Thread):
                 probe = self._verify_if_needed(
                     conn, watch, probe, built[0], segs, seg_dir, now, det, verifier, bool(ctx)
                 )
+                probe = check_continuity(conn, watch, probe, built[0], seg_dir, det, now)
             apply_probe(
                 conn,
                 self.s,

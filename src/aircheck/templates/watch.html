@@ -11,6 +11,8 @@
 .form .check { flex-direction: row; align-items: center; gap: 8px; color: var(--ink); }
 .sheet { width: 220px; border-radius: 4px; border: 1px solid var(--line); background: var(--chip); display: block; }
 .off { opacity: .6; }
+.live { margin-top: 10px; }
+.live video { width: 100%; max-width: 720px; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; display: block; }
 .search-results { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
 .search-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }
 </style>
@@ -98,7 +100,7 @@
       {% if cur %}
       <div style="margin-top:8px">
         <b>Now playing:</b>
-        {% if cur.title_id %}<a href="/titles/{{ cur.title_id }}">{{ cur.detected_title or 'Unknown' }}</a>{% else %}{{ cur.detected_title or 'Unknown' }}{% endif %}
+        {% if item.current_link %}<a href="{{ item.current_link }}"{% if item.current_link.startswith('http') %} target="_blank" rel="noopener"{% endif %}>{{ cur.detected_title or 'Unknown' }}</a>{% else %}{{ cur.detected_title or 'Unknown' }}{% endif %}
         {% if cur.detected_year %} ({{ cur.detected_year }}){% endif %}
         <span class="pill">{{ cur.confidence }}</span>
         <span class="pill">{{ cur.probes }} probe{{ 's' if cur.probes != 1 }}</span>
@@ -115,9 +117,14 @@
       <div class="small muted" style="margin-top:6px">Waiting for first completed segment to probe…</div>
       {% endif %}
       <div class="small muted" style="margin-top:4px">{{ item.segments }} segment{{ 's' if item.segments != 1 }} buffered{% if w.last_probe_at %} · last probed {{ when(w.last_probe_at) }}{% endif %}</div>
+      <div class="live" id="live-{{ w.id }}" hidden>
+        <video controls playsinline></video>
+        <div class="small muted live-note">Plays from the watch's own buffer, about 1–2 minutes behind live; it opens no extra connection.</div>
+      </div>
     </div>
     <div class="actions">
       {% if w.enabled %}
+      <button type="button" class="live-toggle" data-wid="{{ w.id }}">Watch live</button>
       <form class="inline" method="post" action="/watch/{{ w.id }}/probe">
         <button>Probe now</button>
       </form>
@@ -169,7 +176,7 @@
   <tr>
     <td class="small">{{ a.stream_name }}</td>
     <td>
-      {% if a.title_id %}<a href="/titles/{{ a.title_id }}"><b>{{ a.detected_title or 'Unknown' }}</b></a>{% else %}<b>{{ a.detected_title or 'Unknown' }}</b>{% endif %}
+      {% if a.link %}<a href="{{ a.link }}"{% if a.link.startswith('http') %} target="_blank" rel="noopener"{% endif %}><b>{{ a.detected_title or 'Unknown' }}</b></a>{% else %}<b>{{ a.detected_title or 'Unknown' }}</b>{% endif %}
       {% if a.detected_year %} ({{ a.detected_year }}){% endif %}
       <span class="pill">{{ a.confidence }}</span>
       {% if a.wanted == 1 %}<span class="pill on">wanted</span>{% endif %}
@@ -213,6 +220,116 @@
 {% endif %}
 
 <script>
+let hlsLoading = null;
+function loadHls() {
+  hlsLoading ??= new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
+    s.onload = () => resolve(window.Hls);
+    s.onerror = () => { hlsLoading = null; reject(new Error('could not load the player')); };
+    document.head.append(s);
+  });
+  return hlsLoading;
+}
+const LIVE_DEFAULT_NOTE = "Plays from the watch's own buffer, about 1–2 minutes behind live; it opens no extra connection.";
+const players = new Map();
+function stopPlayer(wid, box, video, btn) {
+  players.get(wid)?.();
+  players.delete(wid);
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+  box.hidden = true;
+  btn.textContent = 'Watch live';
+}
+for (const btn of document.querySelectorAll('.live-toggle')) {
+  btn.addEventListener('click', async () => {
+    const wid = btn.dataset.wid;
+    const box = document.getElementById(`live-${wid}`);
+    const video = box.querySelector('video');
+    const note = box.querySelector('.live-note');
+    if (!box.hidden) {
+      stopPlayer(wid, box, video, btn);
+      return;
+    }
+    box.hidden = false;
+    btn.textContent = 'Stop watching';
+    note.textContent = LIVE_DEFAULT_NOTE;
+    const src = `/watch/${wid}/live.m3u8`;
+    try {
+      // Safari plays HLS natively without loading hls.js or hitting ManagedMediaSource quirks.
+      if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        const onErr = () => {
+          note.textContent = 'Playback stopped (stream unavailable or decode error).';
+        };
+        video.addEventListener('error', onErr);
+        players.set(wid, () => video.removeEventListener('error', onErr));
+        video.src = src;
+        video.play().catch(() => {});
+        return;
+      }
+      const Hls = await loadHls();
+      if (box.hidden) return;
+      if (!Hls.isSupported()) {
+        note.textContent = 'This browser cannot play HLS.';
+        return;
+      }
+      const hls = new Hls({
+        liveSyncDurationCount: 2,
+        liveMaxLatencyDurationCount: 4,
+        maxBufferLength: 130,
+        maxMaxBufferLength: 180,
+        maxBufferSize: 200 * 1000 * 1000,
+        backBufferLength: 60,
+        fragLoadingTimeOut: 30000,
+        manifestLoadingTimeOut: 15000,
+      });
+      let netRetries = 0;
+      let mediaRetries = 0;
+      let retryTimer = null;
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        video.play().catch(() => {});
+      });
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        netRetries = 0;
+        mediaRetries = 0;
+        note.textContent = LIVE_DEFAULT_NOTE;
+      });
+      hls.on(Hls.Events.ERROR, (_, d) => {
+        console.warn('watch live hls error:', d.type, d.details, d);
+        if (!d.fatal) return;
+        if (d.response?.code === 404) {
+          note.textContent = 'Nothing buffered yet: wait for the first minute to finish.';
+          hls.destroy();
+          return;
+        }
+        if (d.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 3) {
+          netRetries += 1;
+          note.textContent = `Reconnecting (${d.details})…`;
+          retryTimer = setTimeout(() => hls.startLoad(), 2000);
+          return;
+        }
+        if (d.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 3) {
+          mediaRetries += 1;
+          note.textContent = `Recovering playback (${d.details})…`;
+          hls.recoverMediaError();
+          return;
+        }
+        note.textContent = `Playback stopped (${d.details}).`;
+        hls.destroy();
+      });
+      hls.loadSource(src);
+      hls.attachMedia(video);
+      players.set(wid, () => {
+        if (retryTimer) clearTimeout(retryTimer);
+        hls.destroy();
+      });
+    } catch (e) {
+      note.textContent = e.message;
+    }
+  });
+}
+
 document.getElementById('w-search')?.addEventListener('click', async () => {
   const sid = document.getElementById('w-source').value;
   const q = document.getElementById('w-query').value.trim();

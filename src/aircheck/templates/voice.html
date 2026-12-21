@@ -1,0 +1,264 @@
+{% extends "base.html" %}
+{% block title %}Voices{% endblock %}
+{% block body %}
+<style>
+.voice-head { display: flex; gap: 14px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; margin-bottom: 14px; }
+.voice-head .sub { margin-bottom: 0; }
+.voice-warn { border-left-color: var(--warn); }
+.voice-actor { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+.voice-actor img, .voice-actor .ph { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; background: var(--chip); flex: none; }
+.voice-clips { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; margin-top: 10px; }
+.clip-group { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+.clip-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.clip-item { display: flex; flex-direction: column; gap: 2px; }
+.clip-item audio { width: 100%; height: 32px; }
+</style>
+
+<div class="voice-head">
+  <div>
+    <h1>Voices</h1>
+    <p class="sub">Voice-actor recognition and closed-set dub verification from diarized film audio.</p>
+  </div>
+  <div class="actions">
+    <form class="inline" method="post" action="/voice/run/backfill">
+      <input type="hidden" name="next" value="/voice?tab={{ tab }}">
+      {% if backfill_job %}
+        <button disabled>{{ 'Analyzing films…' if backfill_job.status == 'running' else 'Analysis queued…' }}</button>
+      {% else %}
+        <button class="primary">Analyze missing films</button>
+      {% endif %}
+    </form>
+    <form class="inline" method="post" action="/voice/run/enroll">
+      <input type="hidden" name="next" value="/voice?tab={{ tab }}">
+      {% if enroll_job and enroll_job.status == 'running' %}
+        <button disabled>Enrolling…</button>
+      {% else %}
+        <button>Re-enroll &amp; score</button>
+      {% endif %}
+    </form>
+  </div>
+</div>
+
+{% if not voice_enabled %}
+<div class="msg voice-warn">Automatic voice analysis on ingest is disabled (<code>VOICE_ENABLED=false</code>). You can still run analysis and review manually here.</div>
+{% endif %}
+
+{% if missing_models %}
+<div class="msg voice-warn">
+  Voice models not downloaded yet (<code>{{ missing_models | join(', ') }}</code>).
+  They download automatically on the first analysis run, or run <code>aircheck voice models</code>.
+</div>
+{% endif %}
+
+{% if backfill_job %}
+<div class="msg">
+  <b>Voice analysis</b> is {{ backfill_job.status }}
+  {%- if backfill_progress and backfill_progress.total %}: {{ backfill_progress.stage }} ({{ backfill_progress.done }}/{{ backfill_progress.total }}){% endif %}.
+</div>
+{% endif %}
+
+{% if enroll_job and enroll_job.status == 'running' %}
+<div class="msg">
+  <b>Voice enrollment</b> is running
+  {%- if enroll_progress and enroll_progress.total %}: {{ enroll_progress.stage }} ({{ enroll_progress.done }}/{{ enroll_progress.total }}){% endif %}.
+</div>
+{% endif %}
+
+<div class="stats" style="margin-bottom:18px">
+  <div class="card stat">
+    <div class="n">{{ stats.analyzed_copies }} <span class="muted small" style="font-weight:400">/ {{ stats.eligible_copies }}</span></div>
+    <div class="l">Analyzed films</div>
+  </div>
+  <a class="card stat" href="/voice/actors" style="color:inherit;text-decoration:none">
+    <div class="n">{{ stats.enrolled_actors }}</div>
+    <div class="l">Enrolled actors →</div>
+  </a>
+  <div class="card stat">
+    <div class="n">{{ stats.dub_pending }}</div>
+    <div class="l">Dub checks pending</div>
+  </div>
+  <div class="card stat">
+    <div class="n">{{ stats.actor_pending }}</div>
+    <div class="l">Actor reviews pending</div>
+  </div>
+  <div class="card stat">
+    <div class="n">{{ stats.accepted + stats.auto_applied }}</div>
+    <div class="l">Confirmed / Auto</div>
+  </div>
+</div>
+
+<div class="filters">
+  <a class="{{ 'on' if tab == 'actors' }}" href="/voice?tab=actors">Actor review{% if stats.actor_pending %} · {{ stats.actor_pending }}{% endif %}</a>
+  <a class="{{ 'on' if tab == 'dubs' }}" href="/voice?tab=dubs">Dub checks{% if stats.dub_pending %} · {{ stats.dub_pending }}{% endif %}</a>
+  <a class="{{ 'on' if tab == 'applied' }}" href="/voice?tab=applied">Confirmed &amp; auto{% if stats.accepted + stats.auto_applied %} · {{ stats.accepted + stats.auto_applied }}{% endif %}</a>
+  <a class="{{ 'on' if tab == 'rejected' }}" href="/voice?tab=rejected">Rejected{% if stats.rejected %} · {{ stats.rejected }}{% endif %}</a>
+  <a href="/voice/actors">Voice actors{% if stats.enrolled_actors %} · {{ stats.enrolled_actors }}{% endif %}</a>
+  {% if tab != 'dubs' %}
+  <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
+    <span class="small muted">Sort:</span>
+    <a class="{{ 'on' if sort != 'asc' }}" href="/voice?tab={{ tab }}&amp;sort=desc">Highest %</a>
+    <a class="{{ 'on' if sort == 'asc' }}" href="/voice?tab={{ tab }}&amp;sort=asc">Lowest %</a>
+  </span>
+  {% endif %}
+</div>
+
+{% if tab == 'dubs' %}
+<div class="card list">
+{% for d in dub_checks %}
+  <div class="row">
+    {% if d.poster_url %}<img class="poster" src="{{ d.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
+    <div class="grow">
+      <div class="title">
+        <a href="/copies/{{ d.copy_id }}">{{ d.title }}</a>
+        {% if d.year %}<span class="muted">({{ d.year }})</span>{% endif %}
+      </div>
+      <div class="chips">
+        <span class="pill on">{{ d.studio or 'Unknown studio' }}</span>
+        <span class="pill num">{{ (d.prob * 100) | round | int }}%</span>
+        {% if d.dub_label %}<span class="chip muted">current: {{ d.dub_label }}</span>{% endif %}
+      </div>
+      <div class="small muted" style="margin-top:6px">
+        {{ d.matched_n }}/{{ d.enrolled_n }} enrolled voices matched out of {{ d.cast_n }} cast
+      </div>
+      {% if d.sample_actors %}
+      <div class="chips">
+        {% for a in d.sample_actors %}
+        <span class="chip">{% if a is mapping %}{{ a.name or a.actor_name }}{% else %}{{ a }}{% endif %}</span>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+    <div class="actions">
+      <form class="inline" method="post" action="/voice/dubs/{{ d.id }}/accept">
+        <input type="hidden" name="next" value="/voice?tab=dubs">
+        <button class="primary">Confirm dub</button>
+      </form>
+      <form class="inline" method="post" action="/voice/dubs/{{ d.id }}/reject">
+        <input type="hidden" name="next" value="/voice?tab=dubs">
+        <button class="danger">Reject</button>
+      </form>
+    </div>
+  </div>
+{% else %}
+  <div class="empty">No pending dub verifications.</div>
+{% endfor %}
+</div>
+
+{% else %}
+{% if dub_checks %}
+<h2>{{ 'Confirmed dubs' if tab == 'applied' else 'Rejected dubs' }} <span class="badge">{{ dub_checks | length }}</span></h2>
+<div class="card list" style="margin-bottom:18px">
+{% for d in dub_checks %}
+  <div class="row">
+    {% if d.poster_url %}<img class="poster" src="{{ d.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
+    <div class="grow">
+      <div class="title">
+        <a href="/copies/{{ d.copy_id }}">{{ d.title }}</a>
+        {% if d.year %}<span class="muted">({{ d.year }})</span>{% endif %}
+      </div>
+      <div class="chips">
+        <span class="pill {{ 'on' if d.status == 'accepted' }}">{{ d.studio or 'Unknown studio' }}</span>
+        <span class="pill num">{{ (d.prob * 100) | round | int }}%</span>
+        <span class="chip muted">{{ d.matched_n }}/{{ d.enrolled_n }} enrolled voices matched ({{ d.cast_n }} cast)</span>
+      </div>
+    </div>
+  </div>
+{% endfor %}
+</div>
+{% endif %}
+
+<div class="card list">
+{% for p in predictions %}
+  <div class="row">
+    {% if p.poster_url %}<img class="poster" src="{{ p.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
+    <div class="grow">
+      <div class="title">
+        <a href="/copies/{{ p.copy_id }}">{{ p.title }}</a>
+        {% if p.year %}<span class="muted">({{ p.year }})</span>{% endif %}
+        {% if p.dub_label %}<span class="muted small" style="font-weight:400"> · {{ p.dub_label }}</span>{% endif %}
+      </div>
+
+      <div class="voice-actor">
+        {% if p.actor_photo %}<img src="/archive/file/{{ p.actor_photo | urlencode }}" alt="" loading="lazy">{% else %}<div class="ph"></div>{% endif %}
+        <a class="title" href="/archive/person/{{ p.person_id }}">{{ p.actor_name }}</a>
+        <span class="pill {{ 'on' if p.status in ('accepted', 'auto') }} num">{{ (p.prob * 100) | round | int }}%</span>
+        {% if p.status == 'auto' %}<span class="chip h-ok">auto</span>
+        {% elif p.status == 'accepted' %}<span class="chip h-ok">confirmed</span>
+        {% elif p.status == 'rejected' %}<span class="chip h-bad">rejected</span>{% endif %}
+        <span class="chip muted num">{{ p.speech_s | round | int }} s</span>
+        <span class="chip muted num">AS-norm {{ '%.1f' % p.asnorm }}</span>
+      </div>
+
+      {% if p.clips or (p.ref_copy_id and p.ref_clip) %}
+      <div class="voice-clips">
+        {% if p.clips %}
+        <div class="clip-group">
+          <div class="small muted">Film clips</div>
+          <div class="clip-list">
+            {% for clip in p.clips[:3] %}
+            <div class="clip-item">
+              <span class="small muted num">Clip {{ loop.index }} ({{ clip[0] | mmss }})</span>
+              <audio controls preload="none" src="/voice/clip/{{ p.copy_id }}?start={{ '%.2f' % clip[0] }}&amp;end={{ '%.2f' % clip[1] }}"></audio>
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+
+        {% if p.ref_copy_id and p.ref_clip %}
+        <div class="clip-group">
+          <div class="small muted">Reference · <a href="/copies/{{ p.ref_copy_id }}">{{ p.ref_title or ('Copy #' ~ p.ref_copy_id) }}</a> ({{ p.ref_clip[0] | mmss }})</div>
+          <div class="clip-list">
+            <div class="clip-item">
+              <audio controls preload="none" src="/voice/clip/{{ p.ref_copy_id }}?start={{ '%.2f' % p.ref_clip[0] }}&amp;end={{ '%.2f' % p.ref_clip[1] }}"></audio>
+            </div>
+          </div>
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+
+    <div class="actions">
+      {% set back_url = '/voice?tab=' ~ tab ~ ('&sort=asc' if sort == 'asc' else '') %}
+      {% if tab == 'actors' %}
+      <form class="inline" method="post" action="/voice/predictions/{{ p.id }}/accept">
+        <input type="hidden" name="next" value="{{ back_url }}">
+        <button class="primary">Confirm</button>
+      </form>
+      <form class="inline" method="post" action="/voice/predictions/{{ p.id }}/reject">
+        <input type="hidden" name="next" value="{{ back_url }}">
+        <button class="danger">Reject</button>
+      </form>
+      {% elif tab == 'applied' %}
+      <form class="inline" method="post" action="/voice/predictions/{{ p.id }}/reject">
+        <input type="hidden" name="next" value="{{ back_url }}">
+        <button class="danger">Reject</button>
+      </form>
+      <form class="inline" method="post" action="/voice/predictions/{{ p.id }}/reset">
+        <input type="hidden" name="next" value="{{ back_url }}">
+        <button>Undo</button>
+      </form>
+      {% elif tab == 'rejected' %}
+      <form class="inline" method="post" action="/voice/predictions/{{ p.id }}/reset">
+        <input type="hidden" name="next" value="{{ back_url }}">
+        <button>Restore</button>
+      </form>
+      <form class="inline" method="post" action="/voice/predictions/{{ p.id }}/accept">
+        <input type="hidden" name="next" value="{{ back_url }}">
+        <button class="primary">Confirm</button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+{% else %}
+  <div class="empty">
+    {% if tab == 'actors' %}
+      {% if stats.analyzed_copies == 0 %}No films analyzed yet. Click <b>Analyze missing films</b> to start.{% else %}No actor suggestions waiting for review.{% endif %}
+    {% elif tab == 'applied' %}No confirmed or auto-applied actors yet.
+    {% else %}No rejected suggestions.{% endif %}
+  </div>
+{% endfor %}
+</div>
+{% endif %}
+{% endblock %}
