@@ -104,3 +104,48 @@ uv run --no-project --with sherpa-onnx --with numpy --with scipy python loo.py s
 `sep.py` also needs `demucs`, `soundfile` and the CPU build of torch
 (`--extra-index-url https://download.pytorch.org/whl/cpu`). Keep jobs under a memory cap
 (`ulimit -v 8000000`): the machine has 14 GB, and the app and Jellyfin run on it.
+
+## Phase 0 benchmark (2026-12-20): audit fixes and subtitle-free clusters
+
+The first prototype's "at chance" result was mostly bugs, not the idea:
+
+1. The wespeaker/CAM++ ONNX files expect int16-scale samples into Kaldi fbank (hamming window) and then
+   per-utterance **mean** normalisation (CMN). sherpa-onnx did neither for the r34 file (no
+   `feature_normalize_type` in its metadata). Variance normalisation (CMVN) is *wrong* for these
+   models: r34 within-film LOO 84/68/88% with CMN against 72/55/62% with CMVN, and 4/4 against 0/4 across
+   films. 3D-Speaker models want [-1, 1] samples instead (`normalize_samples=1`).
+2. Joining a character's speech into one clip and embedding it once beats averaging 1-2 s line
+   embeddings (ResNet221 and ReDimNet2: 4/4 against 2/4 across films).
+3. Per-film mean centring removes the protagonist's own voice. Do not centre saved embeddings.
+4. `label_of` read "[YOGI LAUGHS]" as a Yogi line. `bench_common.label_of` drops sound cues and
+   multi-speaker cues.
+
+| File | What it does |
+|---|---|
+| `bench_select.py` | Picks the benchmark films from the catalog (read-only) -> `phase0/manifest.json` |
+| `bench_common.py` | Streamed decode, Silero VAD with probabilities, the speaker encoders, `label_of` |
+| `bench_models.py` | Encoder comparison on the 3 prototype films -> `phase0/bench_models/*.json` |
+| `bench_extract.py` | Subtitle-free over-clustering and pooled cluster embeddings -> `phase0/clusters/<model>/<copy_id>.npz` |
+| `bench_eval.py` | Zero-leakage weakly-supervised enrollment (EM-DD, Sinkhorn EM, NAP/LDA, AS-Norm) and CV/holdout evaluation |
+
+Run from this folder, nice'd and capped (`OMP_NUM_THREADS`, `BENCH_THREADS`); `bench_select.py` needs the
+project (`uv run --project ../.. python bench_select.py`), the rest `uv run --no-project --with
+onnxruntime --with kaldi-native-fbank --with numpy --with scipy`. `bench_extract.py --jobs 3` is
+resumable (it skips finished films) and keeps the per-film turn clustering in `phase0/diar/`, so another
+encoder can be added later with `--models name` without redoing VAD or clustering.
+
+### 50-film subtitle-free results (956 clusters, 2026-12-20)
+
+Enrolling purely from film-level cast lists + diarized clusters (no subtitles at train or test time),
+evaluated with leave-film-out title-grouped 5-fold CV and lift over a studio + year (±3) frequency prior:
+
+- **`wespeaker_r34_cmn` (`EM-DD`):** 5-fold CV (`>=5` enroll films) `mAP = 0.652` (+0.204 over prior `0.448`),
+  `P@5 = 0.626`, `R@15 = 0.708`, `AUC = 0.801`; Cross-Studio (`jess` -> non-`jess`) `mAP = 0.519` (+0.283);
+  Cross-Era (`>=2000` -> `<2000`) `mAP = 0.493` (+0.248) / `AUC = 0.785` (`Sinkhorn-EM + NAP`);
+  Closed-set dub verification `ROC-AUC = 0.988` (`97.9%` pairwise acc); calibrated `P >= 0.90` precision `94–95%`,
+  `ECE = 0.016`, open-set `uFPR90 = 0.000`.
+- **`wespeaker_campp` (`EM-DD`):** 5-fold CV (`>=5`) `mAP = 0.650` (+0.203), `R@15 = 0.714`, `AUC = 0.796`;
+  Cross-Studio `mAP = 0.459` (+0.223); Closed-set dub verification `ROC-AUC = 0.980` (`97.9%` acc).
+- **`ensemble_campp_r34` (L2-concatenated 768-d):** Closed-set dub verification `ROC-AUC = 0.992`
+  (`100%` pairwise acc with film centering); Cross-Studio `AUC = 0.764` (+0.112).
+- **Spoken end-credits ASR sanity check:** `0 / 20` ground-truth movies had spoken dub credits in the final 210 s (NO-GO).
