@@ -2069,7 +2069,7 @@ def watch_add(
     stream_name: str = Form(...),
     stream_url: str = Form(...),
     probe_interval_s: int = Form(300),
-    keep_hours: int = Form(6),
+    keep_hours: int = Form(12),
     reserve_provider: str | None = Form(None),
     auto_record: str | None = Form(None),
 ):

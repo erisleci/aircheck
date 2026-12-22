@@ -1634,7 +1634,7 @@ def create_watch(
     reserve_provider: bool = True,
     auto_record: bool = True,
     probe_interval_s: int = 300,
-    keep_hours: int = 6,
+    keep_hours: int = 12,
 ) -> int:
     src = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (source_id,)).fetchone()
     if src is None:
