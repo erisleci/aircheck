@@ -1376,3 +1376,18 @@ def test_publish_upload_requeues_publish_when_tmp_missing(settings, tmp_path):
         assert p == {"copy_id": cid, "strategy": "e", "now": True}
     finally:
         conn.close()
+
+
+def test_hidden_title_is_not_exported_or_queued(settings, tmp_path):
+    conn = db.connect(settings.db_path)
+    try:
+        db.migrate(conn)
+        tid, _ = _seed_movie_copy(conn, tmp_path, 1)
+        publish.set_hidden_titles(conn, {tid})
+
+        cat = export_catalog(conn, settings, include_unpublished=True, generate_posters=False)
+
+        assert cat["movies"] == []
+        assert publish.select_copies(conn) == []
+    finally:
+        conn.close()

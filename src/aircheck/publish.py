@@ -55,6 +55,7 @@ PAUSED_KEY = "publish_paused"
 AUTO_KEY = "publish_auto"
 STRATEGY_KEY = "publish_strategy"
 MAX_GB_KEY = "publish_max_gb"
+HIDDEN_KEY = "publish_hidden_titles"  # comma-separated title ids
 DEFAULT_MAX_GB = 750.0
 R2_PRICE_PER_GB_MONTH = 0.0185
 
@@ -1289,7 +1290,8 @@ def export_catalog(
                 ORDER BY t.id, c.id
             """
     if include_unpublished or has_published:
-        rows = conn.execute(sql).fetchall()
+        hidden = get_hidden_titles(conn)
+        rows = [r for r in conn.execute(sql) if int(r["title_id"]) not in hidden]
 
     grouped: dict[int, list[sqlite3.Row]] = {}
     for row in rows:
@@ -1544,8 +1546,9 @@ def select_copies(
 
     selected: list[sqlite3.Row] = []
     selected_titles: set[int] = set()
+    hidden = get_hidden_titles(conn) if title_id is None else set()
     for row in rows:
-        if _is_already_published(row, strategy):
+        if int(row["title_id"]) in hidden or _is_already_published(row, strategy):
             continue
         tid = int(row["title_id"])
         if limit is not None and tid not in selected_titles and len(selected_titles) >= limit:
@@ -2014,6 +2017,16 @@ def is_auto(conn: sqlite3.Connection) -> bool:
 def set_auto(conn: sqlite3.Connection, enabled: bool) -> bool:
     _set_state(conn, AUTO_KEY, "1" if enabled else "0")
     return bool(enabled)
+
+
+def get_hidden_titles(conn: sqlite3.Connection) -> set[int]:
+    """Title ids kept off the site; their uploads stay in storage."""
+    raw = _get_state(conn, HIDDEN_KEY) or ""
+    return {int(part) for part in raw.split(",") if part.strip()}
+
+
+def set_hidden_titles(conn: sqlite3.Connection, title_ids: set[int]) -> None:
+    _set_state(conn, HIDDEN_KEY, ",".join(str(i) for i in sorted(title_ids)))
 
 
 def get_strategy(conn: sqlite3.Connection) -> Strategy:
