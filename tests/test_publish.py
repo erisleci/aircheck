@@ -915,7 +915,7 @@ def test_overnight_auto_publish_conditions(settings, tmp_path):
         _, cid2 = _seed_movie_copy(conn, tmp_path, 2)
 
         tz = ZoneInfo(settings.tz)
-        inside_window = datetime(2026, 12, 21, 2, 30, tzinfo=tz)
+        inside_window = datetime(2026, 12, 21, 3, 30, tzinfo=tz)
         outside_window = datetime(2026, 12, 21, 14, 0, tzinfo=tz)
 
         # Disabled by default
@@ -960,6 +960,23 @@ def test_overnight_auto_publish_conditions(settings, tmp_path):
         conn.close()
 
 
+def test_publish_window_is_separate_from_downloads(settings):
+    from zoneinfo import ZoneInfo
+
+    from aircheck.services import next_publish_start, next_window_start
+
+    tz = ZoneInfo(settings.tz)
+
+    def at(day, hour, minute=0):
+        return datetime(2026, 12, day, hour, minute, tzinfo=tz)
+
+    assert next_publish_start(settings, at(21, 2, 59)) == int(at(21, 3).timestamp())
+    assert next_publish_start(settings, at(21, 3)) is None
+    assert next_publish_start(settings, at(21, 9, 59)) is None
+    assert next_publish_start(settings, at(21, 10)) == int(at(22, 3).timestamp())
+    assert next_window_start(settings, at(21, 2)) is None  # downloads keep 01:00-07:00
+
+
 def test_publish_job_defers_outside_window_and_auto_job_repeats(settings, tmp_path, monkeypatch):
     from aircheck import jobs, services
 
@@ -968,7 +985,7 @@ def test_publish_job_defers_outside_window_and_auto_job_repeats(settings, tmp_pa
         db.migrate(conn)
         _, cid = _seed_movie_copy(conn, tmp_path, 1)
 
-        # Force outside night window
+        # Force outside the window
         monkeypatch.setattr(services, "next_window_start", lambda *a, **kw: 2_000_000_000)
         called = []
         monkeypatch.setattr(publish, "prepare_copy", lambda *a, **kw: called.append(1))

@@ -318,9 +318,9 @@ def job_handlers(
             if pub.is_paused(conn):
                 raise jobs.Defer(int(time.time()) + 86400, "publishing paused")
             if not payload.get("now"):
-                wait = next_window_start(settings, extended_until=window.extended_until(conn))
+                wait = next_publish_start(settings)
                 if wait is not None:
-                    raise jobs.Defer(wait, "outside the night window")
+                    raise jobs.Defer(wait, "outside the publish window")
 
             cap_gb = pub.get_max_gb(conn)
             if pub.over_storage_cap(conn, cap_gb):
@@ -399,9 +399,9 @@ def job_handlers(
             if pub.is_paused(conn):
                 raise jobs.Defer(int(time.time()) + 86400, "publishing paused")
             if not payload.get("now"):
-                wait = next_window_start(settings, extended_until=window.extended_until(conn))
+                wait = next_publish_start(settings)
                 if wait is not None:
-                    raise jobs.Defer(wait, "outside the night window")
+                    raise jobs.Defer(wait, "outside the publish window")
 
             cap_gb = pub.get_max_gb(conn)
             if pub.over_storage_cap(conn, cap_gb):
@@ -570,3 +570,13 @@ def next_window_start(
     if now.hour >= end:
         opens += timedelta(days=1)
     return int(opens.timestamp())
+
+
+def next_publish_start(settings: Settings, now: datetime | None = None) -> int | None:
+    """None inside the publish window (PUBLISH_WINDOW_START/END), else the Unix time it
+    next opens. Extending the download window doesn't change it."""
+    hours = {
+        "download_window_start": settings.publish_window_start,
+        "download_window_end": settings.publish_window_end,
+    }
+    return next_window_start(settings.model_copy(update=hours), now=now)

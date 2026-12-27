@@ -674,7 +674,7 @@ def _scheduled(settings) -> list[tuple[str, str, str, str]]:
          "Diarizes and embeds unanalyzed movie copies, then re-enrolls and scores.",
          "on demand"),
         ("publish_auto", "Overnight publish",
-         "Queues the next unpublished movie copy during the night window when auto-publish is on.",
+         "Queues the next unpublished copy during the publish window when auto-publish is on.",
          "every 10 min"),
     ]  # fmt: skip
 

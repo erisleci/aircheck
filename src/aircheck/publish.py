@@ -30,7 +30,7 @@ from xml.etree import ElementTree as ET
 
 import httpx
 
-from . import jobs, window
+from . import jobs
 from .config import Settings
 from .normalize import strip_diacritics
 
@@ -2174,9 +2174,9 @@ def maybe_enqueue_auto(
     if not is_auto(conn) or is_paused(conn):
         return None
 
-    from .services import next_window_start
+    from .services import next_publish_start
 
-    if next_window_start(settings, now=now, extended_until=window.extended_until(conn)) is not None:
+    if next_publish_start(settings, now=now) is not None:
         return None
 
     if over_storage_cap(conn):
@@ -2227,7 +2227,7 @@ def dashboard(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Build summary metrics and filterable movie-copy rows for the /publish UI."""
-    from .services import next_window_start
+    from .services import next_publish_start
 
     mode = filter_mode if filter_mode in ("all", "unpublished", "published") else "all"
     has_pub = _table_exists(conn, "published_copies")
@@ -2429,9 +2429,8 @@ def dashboard(
     used_gb = total_bytes / 1e9
     max_gb = get_max_gb(conn)
     cap_pct = min(100.0, (used_gb / max_gb) * 100.0) if max_gb > 0 else 100.0
-    ext_until = window.extended_until(conn)
-    next_win = next_window_start(settings, now=now, extended_until=ext_until)
-    window_text = f"{settings.download_window_start:02d}:00–{settings.download_window_end:02d}:00"
+    next_win = next_publish_start(settings, now=now)
+    window_text = f"{settings.publish_window_start:02d}:00–{settings.publish_window_end:02d}:00"
 
     return {
         "stats": {

@@ -99,7 +99,7 @@
       <span class="pill">Strategy {{ stats.strategy | upper }}</span>
     </div>
     <div class="l" style="margin-top:6px">
-      Night window {{ stats.window_text }} ·
+      Publish window {{ stats.window_text }} ·
       {% if stats.window_open %}<span class="h-ok">open now</span>{% elif stats.next_window_ts %}opens {{ when(stats.next_window_ts) }}{% endif %}
     </div>
   </div>

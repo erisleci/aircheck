@@ -116,6 +116,9 @@ class Settings(BaseSettings):
     publish_stream_url: str = "https://stream.example.com"
     publish_work_dir: Path | None = None
     publish_out_dir: Path | None = None
+    # Encoding and uploading run only in this window (local time, hours), unless queued "now".
+    publish_window_start: int = 3
+    publish_window_end: int = 10
 
     @property
     def marker_paths(self) -> list[Path]:
