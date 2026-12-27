@@ -51,6 +51,7 @@
         <div>
           {% if voice.clusters %}
             <b>{{ voice.clusters }}</b> speaker cluster{{ 's' if voice.clusters != 1 }} analyzed.
+            {% if voice.songs %}<span class="small muted">{{ voice.songs }} skipped: English song{{ 's' if voice.songs != 1 }}.</span>{% endif %}
           {% else %}
             <span class="muted">Not analyzed yet.</span>
           {% endif %}

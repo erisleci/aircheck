@@ -6,8 +6,9 @@ long enough gets one pooled embedding from two speaker models (CAM++ and ResNet3
 cast the archive knows are the training set: every actor who appears in enough of them is
 mined out of the cluster bags (EM-DD), and the prototypes score the voices of films that have no
 cast (AS-Norm, then a logistic calibration fitted out of fold). Confident matches become the
-copy's cast; the rest wait on the Review page. Copies of unknown dub are also checked against
-the casts of the dubs the archive lists for the film.
+copy's cast; the rest wait on the Review page. Voices that sing in English (songs the dub left
+as they were) are found with Whisper and kept out of both enrolment and scoring. Copies of
+unknown dub are also checked against the casts of the dubs the archive lists for the film.
 
 Pure NumPy plus onnxruntime and ffmpeg: no scipy, scikit-learn or kaldi.
 """
@@ -48,6 +49,10 @@ MIN_ENROLL_SPEECH_S = 15.0
 MIN_SCORE_SPEECH_S = 8.0
 MAX_CLIP_S = 15.0
 CALIBRATOR_KEY = "voice_calibrator"
+# A voice that sounds English and not at all Albanian is a song left undubbed. Only English
+# counts: short Albanian clips are now and then taken for Hungarian or the like.
+SONG_EN_MIN = 0.4
+SONG_SQ_MAX = 0.03
 
 MODEL_FILES: dict[str, tuple[str, str]] = {
     "vad": (
@@ -547,6 +552,91 @@ def _analyse_audio(x16: np.ndarray, paths: dict[str, Path], threads: int) -> lis
 # ---- which copies, which people -------------------------------------------------------------
 
 
+def _song_sql(alias: str = "v") -> str:
+    """True for a voice that was checked and sings in English; false while unchecked."""
+    return (
+        f"(coalesce({alias}.lang_en, 0) >= {SONG_EN_MIN}"
+        f" AND coalesce({alias}.lang_sq, 1) <= {SONG_SQ_MAX})"
+    )
+
+
+def _read_clips(path: Path, clips: list[list[float]]) -> np.ndarray:
+    """The clips' audio joined, mono 16 kHz float, at most 30 s of it."""
+    parts = []
+    for s, e in clips:
+        cmd = [
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-ss", f"{s:.2f}", "-t", f"{e - s:.2f}",
+            "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-",
+        ]  # fmt: skip
+        r = subprocess.run(cmd, capture_output=True)
+        if r.returncode == 0:
+            parts.append(_to_float(np.frombuffer(r.stdout, np.int16)))
+    return np.concatenate(parts)[: 30 * SR] if parts else np.zeros(0, np.float32)
+
+
+def unchecked_voices(conn: sqlite3.Connection, copy_id: int | None = None) -> list[sqlite3.Row]:
+    """Voices whose language is not known yet, those behind an open match first."""
+    return conn.execute(
+        f"""SELECT v.copy_id, v.cluster_idx, c.path,
+                   (SELECT v2.clips_json FROM voice_clusters v2 WHERE v2.copy_id = v.copy_id
+                      AND v2.cluster_idx = v.cluster_idx
+                    ORDER BY (v2.model = 'campp') DESC LIMIT 1) AS clips_json,
+                   EXISTS (SELECT 1 FROM voice_predictions p WHERE p.copy_id = v.copy_id
+                      AND p.cluster_idx = v.cluster_idx
+                      AND p.status IN ('auto', 'suggested')) AS open_match
+            FROM voice_clusters v JOIN copies c ON c.id = v.copy_id
+            JOIN titles t ON t.id = c.title_id
+            WHERE v.cluster_idx >= 0 AND v.lang_sq IS NULL AND {_eligible_sql()}
+              AND (? IS NULL OR v.copy_id = ?)
+            GROUP BY v.copy_id, v.cluster_idx
+            ORDER BY open_match DESC, v.copy_id, v.cluster_idx""",
+        (copy_id, copy_id),
+    ).fetchall()
+
+
+def check_languages(
+    conn: sqlite3.Connection,
+    detect: Callable[[np.ndarray], dict[str, float]],
+    *,
+    copy_id: int | None = None,
+    budget_s: float | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, int]:
+    """Find the voices that are English songs, and score the copies that have one again without
+    it. Stops after budget_s. {'checked', 'songs', 'remaining'}: remaining leaves out copies
+    whose file is gone."""
+    todo = unchecked_voices(conn, copy_id)
+    there = {p: Path(p).is_file() for p in {r["path"] for r in todo}}
+    todo = [r for r in todo if there[r["path"]]]
+    t0 = time.monotonic()
+    checked = 0
+    songs: dict[int, int] = defaultdict(int)
+    for r in todo:
+        if budget_s is not None and time.monotonic() - t0 >= budget_s:
+            break
+        if progress:
+            progress(checked, len(todo), "checking languages")
+        x = _read_clips(Path(r["path"]), json.loads(r["clips_json"] or "[]"))
+        probs = detect(x) if len(x) >= SR else {}  # nothing to hear: not called a song
+        sq, en = float(probs.get("sq", 0.0)), float(probs.get("en", 0.0))
+        with conn:
+            conn.execute(
+                "UPDATE voice_clusters SET lang_sq = ?, lang_en = ? "
+                "WHERE copy_id = ? AND cluster_idx = ?",
+                (sq, en, r["copy_id"], r["cluster_idx"]),
+            )
+        checked += 1
+        if en >= SONG_EN_MIN and sq <= SONG_SQ_MAX:
+            songs[r["copy_id"]] += 1
+    for cid in songs:
+        score_copy(conn, cid)
+    return {
+        "checked": checked,
+        "songs": sum(songs.values()),
+        "remaining": len(todo) - checked,
+    }
+
+
 def unanalyzed_copies(conn: sqlite3.Connection, *, limit: int | None = None) -> list[sqlite3.Row]:
     """Healthy Albanian-audio movie copies on disk that have no voice analysis yet."""
     rows = conn.execute(
@@ -683,12 +773,12 @@ class _Voices:
 
 def _load_clusters(conn: sqlite3.Connection, copy_id: int | None = None) -> dict[int, dict]:
     """copy_id -> {cluster_idx: {speech_s, intra, clips, emb: {model: vector}}} for healthy
-    Albanian-audio movie copies."""
+    Albanian-audio movie copies, without the voices that are English songs."""
     sql = f"""SELECT v.copy_id, v.model, v.cluster_idx, v.speech_s, v.intra_cos, v.embedding,
                      v.clips_json
               FROM voice_clusters v JOIN copies c ON c.id = v.copy_id
               JOIN titles t ON t.id = c.title_id
-              WHERE v.cluster_idx >= 0 AND {_eligible_sql()}"""
+              WHERE v.cluster_idx >= 0 AND NOT {_song_sql()} AND {_eligible_sql()}"""
     args: tuple = ()
     if copy_id is not None:
         sql += " AND v.copy_id = ?"
@@ -1313,6 +1403,7 @@ def score_copy(
         return zero
     per = _load_clusters(conn, copy_id).get(copy_id)
     if not per:
+        _clear_machine_rows(conn, copy_id, predictions=True)
         return zero
     v = _voices(per, copy_id, c["title_id"], c["dub_label"], scorer.kind)
     if v is None:
@@ -1677,6 +1768,7 @@ def backfill(
     *,
     limit: int | None = None,
     threads: int = 2,
+    detect: Callable[[np.ndarray], dict[str, float]] | None = None,
     progress: Callable[[int, int, str], None] | None = None,
     stop: Callable[[], bool] | None = None,
 ) -> dict[str, int]:
@@ -1697,6 +1789,8 @@ def backfill(
             failed += 1
             continue
         try:
+            if detect:
+                check_languages(conn, detect, copy_id=r["id"])
             score_copy(conn, r["id"])
         except Exception as e:  # noqa: BLE001
             log.warning("voice: scoring copy %s failed: %s", r["id"], e)
@@ -1964,8 +2058,14 @@ def copy_voice_info(conn: sqlite3.Connection, copy_id: int) -> dict:
         "AND cluster_idx >= 0",
         (copy_id,),
     ).fetchone()[0]
+    songs = conn.execute(
+        f"SELECT count(DISTINCT cluster_idx) FROM voice_clusters v WHERE copy_id = ? "
+        f"AND cluster_idx >= 0 AND {_song_sql()}",
+        (copy_id,),
+    ).fetchone()[0]
     return {
         "clusters": n,
+        "songs": songs,
         "predictions": list_predictions(conn, statuses=(), copy_id=copy_id, limit=100),
         "dub_checks": _dub_check_rows(conn, "all", copy_id, 20),
     }
