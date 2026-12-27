@@ -31,6 +31,7 @@ from fastapi.templating import Jinja2Templates
 from . import db, jobs, media, publish, reference, sources, tracker, trim, voice, watch, window
 from .ingest import Ingester, IngestError
 from .matcher import Matcher, Query, search
+from .normalize import person_key
 from .tmdb import is_tv_link, parse_tmdb_ref
 from .wanted import label_key, why_not_wanted
 
@@ -993,13 +994,20 @@ def archive_person(request: Request, person_id: int, conn: sqlite3.Connection = 
     p = conn.execute("SELECT * FROM ref_people WHERE id = ?", (person_id,)).fetchone()
     if p is None:
         raise HTTPException(404, "no such person")
+    # The archives give one actor several entries: the page shows the credits of them all.
+    key = person_key(p["name"])
+    same = [
+        r["id"]
+        for r in conn.execute("SELECT id, name FROM ref_people")
+        if r["id"] == person_id or (key and person_key(r["name"]) == key)
+    ]
     roles = conn.execute(
-        """SELECT c.kind, c.role, d.studio, d.studio_source, r.id AS ref_id, r.title_sq,
+        f"""SELECT c.kind, c.role, d.studio, d.studio_source, r.id AS ref_id, r.title_sq,
                r.title_en, r.year, r.kind AS title_kind
            FROM ref_credits c JOIN ref_dubs d ON d.id = c.dub_id
            JOIN ref_titles r ON r.id = d.ref_title_id
-           WHERE c.person_id = ? ORDER BY r.year, r.title_en""",
-        (person_id,),
+           WHERE c.person_id IN ({",".join("?" * len(same))}) ORDER BY r.year, r.title_en""",
+        same,
     ).fetchall()
     return render(
         request,

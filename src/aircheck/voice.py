@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 
 from . import jobs
-from .normalize import normalize
+from .normalize import normalize, person_key
 from .reference import dub_key
 
 log = logging.getLogger(__name__)
@@ -670,7 +670,7 @@ def _valid_person_name(name: str | None) -> bool:
 
 
 def _pkey(name: str | None) -> str:
-    return normalize(_clean_name(name))
+    return person_key(_clean_name(name))
 
 
 @dataclass

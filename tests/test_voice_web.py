@@ -479,3 +479,26 @@ def test_voice_actors_page_and_person_sample(web, settings):
     assert r_person.status_code == 200
     assert "Voice sample" in r_person.text
     assert f"/voice/clip/{data['cid2']}?start=60.00&amp;end=66.00" in r_person.text
+
+
+def test_person_page_joins_two_spellings_of_one_actor(web, settings):
+    client, conn = web
+    data = _seed_voice_data(conn, settings)
+    with conn:
+        main = conn.execute(
+            "INSERT INTO ref_people (source, page, name) VALUES ('a', 'x', 'Esmeralda Kame')"
+        ).lastrowid
+        other = conn.execute(
+            "INSERT INTO ref_people (source, page, name) VALUES ('b', 'y', 'Esi Kame')"
+        ).lastrowid
+        for pos, (pid, role) in enumerate(((main, "Role One"), (other, "Role Two")), 5):
+            conn.execute(
+                """INSERT INTO ref_credits (dub_id, position, kind, person_id, name, role)
+                   VALUES (?, ?, 'cast', ?, 'x', ?)""",
+                (data["dub_id"], pos, pid, role),
+            )
+    for pid in (main, other):
+        page = client.get(f"/archive/person/{pid}").text
+        assert "Role One" in page and "Role Two" in page
+    assert "Role One" not in client.get(f"/archive/person/{data['person_id']}").text
+    assert voice._people(conn).canon[other] == voice._people(conn).canon[main]

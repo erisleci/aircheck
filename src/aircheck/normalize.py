@@ -45,6 +45,19 @@ def normalize(title: str | None) -> str:
     return t
 
 
+# Voice actors credited under two spellings: the normalized other name -> the main one.
+PERSON_ALIASES = {
+    "esi kame": "esmeralda kame",
+    "liljana shanto": "liliana shanto",
+}
+
+
+def person_key(name: str | None) -> str:
+    """What tells two credited people apart: the normalized name, other spellings resolved."""
+    key = normalize(name)
+    return PERSON_ALIASES.get(key, key)
+
+
 def extract_year(text: str | None) -> int | None:
     """The first plausible year in a string, if any."""
     if not text:

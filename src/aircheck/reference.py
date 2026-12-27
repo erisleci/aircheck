@@ -12,7 +12,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from .normalize import normalize
+from .normalize import normalize, person_key
 from .wanted import why_not_wanted
 
 log = logging.getLogger(__name__)
@@ -177,7 +177,7 @@ def _one_per_person(actors: list[tuple[str, str | None, str | None]]):
     by: dict[str, list] = {}
     for name, role, photo in actors:
         clean = re.sub(r"[\u200b-\u200d\ufeff]", "", name).strip()
-        key = normalize(clean) or clean.casefold()
+        key = person_key(clean) or clean.casefold()
         e = by.setdefault(key, [clean, [], photo])
         if clean != e[0] and not clean.isascii() and e[0].isascii():
             e[0] = clean
