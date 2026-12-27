@@ -365,6 +365,21 @@ def test_relabel_renames_file_and_nfo(env):
         ing.relabel(r2.copy_id, "Jess Discographic")
 
 
+def test_relabel_job_ends_when_the_label_is_taken(env):
+    from aircheck import jobs
+    from aircheck.services import job_handlers
+
+    s, conn, build, _ = env
+    ing = build()
+    ing.ingest(make_clip(inbox(s) / "x.mp4"), Hints(tmdb_id=808, dub_label="Jess"))
+    r = ing.ingest(make_clip(inbox(s) / "y.mp4"), Hints(tmdb_id=808, dub_label="Other"))
+    job_id = jobs.enqueue(conn, "relabel", {"copy_id": r.copy_id, "label": "Jess"})
+    assert jobs.run_one(conn, {"relabel": job_handlers(s)(conn)["relabel"]})
+    status = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()[0]
+    label = conn.execute("SELECT dub_label FROM copies WHERE id = ?", (r.copy_id,)).fetchone()[0]
+    assert (status, label) == ("done", "Other") and r.path.exists()
+
+
 def test_folder_names_keep_colons_slashes_and_dots_readable():
     from aircheck.ingest import folder_name, safe_name
 

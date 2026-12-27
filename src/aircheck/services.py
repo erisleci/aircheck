@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from . import jellyfin, jobs, window
 from .config import Settings
-from .ingest import Ingester
+from .ingest import Ingester, LabelTaken
 from .langcheck import WhisperDetector
 from .matcher import Matcher
 from .tmdb import client_from_settings
@@ -193,7 +193,10 @@ def job_handlers(
             ing.refile(payload["copy_id"], tmdb_id=payload.get("tmdb_id"))
 
         def relabel(payload: dict) -> None:
-            ing.relabel(payload["copy_id"], payload["label"])
+            try:
+                ing.relabel(payload["copy_id"], payload["label"])
+            except LabelTaken as e:  # a retry can't help: the copy keeps its label
+                log.info("copy %s not relabelled: %s", payload["copy_id"], e)
 
         def trim(payload: dict) -> None:
             """Cut a copy. A trim made by hand first teaches auto-trim its two edges;

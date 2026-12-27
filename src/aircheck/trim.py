@@ -152,15 +152,24 @@ def cut(
         raise TrimError("not enough free space to write the trimmed copy")
     tmp = src.with_name(f".{src.stem}.trimming{src.suffix}")
     want = end_s - start_s
-    try:
+
+    def write(length: float) -> media.Probe:
         subprocess.run(
             [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-             "-ss", f"{start_s:.3f}", "-i", str(src), "-t", f"{want:.3f}",
+             "-ss", f"{start_s:.3f}", "-i", str(src), "-t", f"{length:.3f}",
              "-map", "0", "-c", "copy", "-map_metadata", "0", "-map_chapters", "-1",
              "-avoid_negative_ts", "make_zero", str(tmp)],
             capture_output=True, timeout=3600, check=True,
         )  # fmt: skip
-        p = media.probe(tmp)
+        return media.probe(tmp)
+
+    try:
+        p = write(want)
+        if p.duration_s > want + 30:
+            # The end is right at a hole in the file. ffmpeg stops by decode time, so a
+            # frame shown after the hole but decoded before it comes along and stretches
+            # the cut across the hole. Stop a second before it.
+            p = write(want - 1)
     except subprocess.CalledProcessError as e:
         tmp.unlink(missing_ok=True)
         raise TrimError(f"ffmpeg failed: {e.stderr.decode(errors='replace').strip()[:300]}") from e

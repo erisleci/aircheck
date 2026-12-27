@@ -114,6 +114,21 @@ def test_cut_refuses_a_bad_result(settings, conn, tmp_path):
     assert row(conn, cid)["needs_trim"] == 1 and abs(media.probe(src).duration_s - 120) < 1
 
 
+def test_cut_ending_at_a_hole_in_the_file(conn, tmp_path):
+    """A frame shown after the hole but decoded before it must not stretch the cut."""
+    whole = make_mkv(tmp_path / "whole.mkv", seconds=120)
+    src = tmp_path / "holed.mkv"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(whole), "-map", "0",
+         "-c", "copy", "-bsf:v", "setts=ts=TS+gte(PTS*TB\\,100)*300/TB",
+         "-bsf:a", "setts=ts=TS+gte(PTS*TB\\,100)*300/TB", str(src)],
+        check=True,
+    )  # fmt: skip
+    cid = add_copy(conn, src)
+    trim.cut(conn, cid, 10, 100, to_trash=lambda p: p)
+    assert 87 <= row(conn, cid)["duration_s"] <= 92
+
+
 def test_trim_pages(settings):
     app = create_app(settings)
     with TestClient(app) as client:

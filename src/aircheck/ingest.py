@@ -61,6 +61,10 @@ class IngestError(RuntimeError):
     pass
 
 
+class LabelTaken(IngestError):
+    """Another copy of the film already has this dub label."""
+
+
 @dataclass
 class Hints:
     title_sq: str | None = None
@@ -417,7 +421,7 @@ class Ingester:
                 "SELECT 1 FROM copies WHERE path = ? AND id <> ?", (str(dest), copy_id)
             ).fetchone()
             if clash or (dest != src and dest.exists()):
-                raise IngestError(f"this film already has a copy labelled {label!r}")
+                raise LabelTaken(f"this film already has a copy labelled {label!r}")
             storage.require_media(self.s)
             if dest != src:
                 src.rename(dest)
