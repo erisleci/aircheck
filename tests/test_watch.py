@@ -6,6 +6,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 from fastapi.testclient import TestClient
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 from aircheck import db, epg, recorder, watch
 from aircheck.app import create_app
 from aircheck.config import Settings
+from aircheck.wanted import why_not_wanted
 
 
 def _make_settings(tmp_path: Path) -> Settings:
@@ -1246,3 +1248,122 @@ def test_gemini_and_fallback_continuity_question(tmp_path: Path):
     assert watch.parse_continuity_json('{"same": "yes", "confidence": "x"}') == (
         watch.ContinuityResult(False, "low", "")
     )
+
+
+def _saving(tmp_path: Path):
+    """A watch with Narnia (not wanted) on air after Space Chimps; returns a prober."""
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+    wid = watch.create_watch(
+        conn, source_id=_add_source(conn, "p"), stream_name="Kids",
+        stream_url="http://example.invalid/1.ts",
+    )  # fmt: skip
+    with conn:
+        tid = conn.execute(
+            """INSERT INTO titles (kind, tmdb_id, title_en, year)
+               VALUES ('movie', 411, 'Narnia', 2005)"""
+        ).lastrowid
+    spans: list[tuple[int, int]] = []
+
+    def export(c, st, w, a):
+        spans.append(watch.export_span(c, a))
+        with c:
+            c.execute("UPDATE watch_airings SET status = 'recorded' WHERE id = ?", (a["id"],))
+        return tmp_path / "x.ts"
+
+    def row():
+        return conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+
+    def probe(title: str, tmdb: int, ts: int, *, card: bool = False):
+        p = watch.ProbeResult(
+            kind="movie", title=title, tmdb_id=tmdb, confidence="high", is_credits=card,
+            wanted=False, wanted_reason="not animated", title_id=tid if tmdb == 411 else None,
+        )  # fmt: skip
+        return watch.apply_probe(
+            conn, s, row(), p, seg_ts=ts, seg_end_ts=ts + 60, now=ts + 60, exporter=export
+        )
+
+    probe("Space Chimps", 11802, 10_000)
+    probe("Space Chimps", 11802, 12_000)
+    air = probe("Narnia", 411, 13_600, card=True)
+    probe("Narnia", 411, 18_000)
+    return s, conn, row, probe, air, spans, tid
+
+
+def test_save_on_air_waits_for_the_end_and_keeps_the_whole_film(tmp_path: Path):
+    s, conn, row, probe, air, spans, tid = _saving(tmp_path)
+    assert watch.request_save(conn, row(), air) is True
+    assert spans == []  # nothing exported while it's on
+    probe("Narnia", 411, 20_000)
+    probe("Finding Dory", 127380, 21_000, card=True)
+    a = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (air["id"],)).fetchone()
+    assert a["status"] == "recorded"  # not wanted by the rule, but asked for
+    start, end = spans[0]
+    # Reaches back to when Space Chimps was last seen, and past when Dory was seen.
+    assert start == 12_060 - watch.PAD_BEFORE_S
+    assert end >= 21_000
+    # The film is over: Save exports right away now.
+    assert watch.request_save(conn, row(), a) is False
+    conn.close()
+
+
+def test_cancelled_save_is_skipped_again(tmp_path: Path):
+    s, conn, row, probe, air, spans, tid = _saving(tmp_path)
+    watch.request_save(conn, row(), air)
+    watch.cancel_save(conn, air)
+    probe("Finding Dory", 127380, 21_000, card=True)
+    a = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (air["id"],)).fetchone()
+    assert a["status"] == "skipped" and spans == []
+    assert conn.execute("SELECT count(*) FROM want_anyway").fetchone()[0] == 0
+    conn.close()
+
+
+def test_stopping_the_watch_exports_a_requested_save(tmp_path: Path, monkeypatch):
+    s, conn, row, probe, air, spans, tid = _saving(tmp_path)
+    watch.request_save(conn, row(), air)
+    got = []
+
+    def export(c, st, w, a):
+        got.append(a["id"])
+        return Path("x")
+
+    monkeypatch.setattr(watch, "export_airing", export)
+    watch.Watcher._save_requested(SimpleNamespace(s=s), conn, row()["id"])
+    assert got == [air["id"]] and row()["current_airing_id"] is None
+    conn.close()
+
+
+def test_saved_film_stays_wanted_until_a_healthy_copy(tmp_path: Path):
+    s, conn, row, probe, air, spans, tid = _saving(tmp_path)
+
+    def why():
+        return why_not_wanted(conn, tid, year_cutoff=2015)
+
+    assert why() == "not animated"
+    watch.request_save(conn, row(), air)
+    assert why() is None
+    f = tmp_path / "narnia.mkv"
+    f.touch()
+    with conn:
+        conn.execute(
+            """INSERT INTO copies (title_id, path, source_kind, health, audio_lang)
+               VALUES (?, ?, 'iptv', 'suspect', 'sq')""",
+            (tid, str(f)),
+        )
+    assert why() is None  # a broken copy doesn't count
+    with conn:
+        conn.execute("UPDATE copies SET health = 'ok'")
+    assert why() == "already owned"
+    conn.close()
+
+
+def test_save_route_on_air(tmp_path: Path):
+    s, conn, row, probe, air, spans, tid = _saving(tmp_path)
+    conn.close()
+    app = create_app(s)
+    with TestClient(app) as client:
+        r = client.post(f"/watch/airings/{air['id']}/save", follow_redirects=True)
+        assert "once it ends" in r.text and "saves when it ends" in r.text
+        r = client.post(f"/watch/airings/{air['id']}/unsave", follow_redirects=True)
+        assert "saves when it ends" not in r.text

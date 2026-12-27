@@ -186,9 +186,14 @@
     <td class="small num">{{ ((a.ended_at or a.last_seen_at) - a.started_at)|span }}</td>
     <td class="small"><span class="pill {{ 'on' if a.status in ('watching', 'recorded') else '' }}">{{ a.status }}</span></td>
     <td class="r">
-      {% if a.status != 'recorded' %}
+      {% if a.status == 'watching' and a.keep_requested %}
+      <span class="small muted">saves when it ends</span>
+      <form class="inline" method="post" action="/watch/airings/{{ a.id }}/unsave">
+        <button title="Don't save it after all">Cancel</button>
+      </form>
+      {% elif a.status != 'recorded' %}
       <form class="inline" method="post" action="/watch/airings/{{ a.id }}/save">
-        <button title="Join buffered segments and send to ingest">Save</button>
+        <button title="{{ 'Save the whole film once it ends' if a.status == 'watching' else 'Join buffered segments and send to ingest' }}">Save</button>
       </form>
       {% endif %}
     </td>

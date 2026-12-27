@@ -57,6 +57,7 @@ MIN_MOVIE_S = 45 * 60  # continuous run required to auto-record as a film
 MAX_AD_BREAK_S = 15 * 60  # promo/unknown gap tolerated inside one movie
 PAD_BEFORE_S = 180  # padding added before detected start when exporting
 PAD_AFTER_S = 180  # padding added after detected end when exporting
+WIDEN_S = 35 * 60  # how far an export may reach past a guessed boundary (see export_span)
 JOINED_MID_WINDOW_S = 6 * 60  # airing starting this soon after capture boot = mid-stream
 SHEET_KEEP_S = 48 * 3600  # keep contact-sheet JPEGs for inspection
 FRAME_MIN_DETAIL = 8.0  # std below this is flat (black/fade)
@@ -1374,7 +1375,9 @@ def finalize_airing(
     airing = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (airing["id"],)).fetchone()
 
     skip_reason: str | None = None
-    if airing["kind"] != "movie":
+    if airing["keep_requested"]:
+        pass  # saved by hand: none of the rules below apply
+    elif airing["kind"] != "movie":
         skip_reason = f"not a film ({airing['kind']})"
     elif duration_s < MIN_MOVIE_S:
         skip_reason = f"too short ({duration_s // 60} min)"
@@ -1423,6 +1426,62 @@ def finalize_airing(
     return "recorded"
 
 
+def request_save(conn: sqlite3.Connection, watch: sqlite3.Row, airing: sqlite3.Row) -> bool:
+    """Save was pressed on `airing`. True when it is still on air: it is marked and
+    finalize_airing exports it once it ends. False when it is over: export it now."""
+    with conn:
+        if airing["title_id"]:
+            # Asked for by hand, so a repeat is wanted too until we own a healthy copy.
+            conn.execute(
+                "INSERT OR IGNORE INTO want_anyway (title_id) VALUES (?)", (airing["title_id"],)
+            )
+        on_air = (
+            airing["status"] == "watching"
+            and airing["ended_at"] is None
+            and watch["current_airing_id"] == airing["id"]
+            and bool(watch["enabled"])
+        )
+        if on_air:
+            conn.execute(
+                "UPDATE watch_airings SET keep_requested = 1 WHERE id = ?", (airing["id"],)
+            )
+    return on_air
+
+
+def cancel_save(conn: sqlite3.Connection, airing: sqlite3.Row) -> None:
+    with conn:
+        conn.execute("UPDATE watch_airings SET keep_requested = 0 WHERE id = ?", (airing["id"],))
+        if airing["title_id"]:
+            conn.execute("DELETE FROM want_anyway WHERE title_id = ?", (airing["title_id"],))
+
+
+def export_span(conn: sqlite3.Connection, airing: sqlite3.Row) -> tuple[int, int]:
+    """The stretch to export, padding included. Where one programme ends and the next
+    starts is a guess (the longest black gap between two probes up to 25 min apart), and
+    a wrong one loses part of the film. So reach back to when the previous programme was
+    last seen, and on to when the next one was first seen. Trimming removes the rest."""
+    end = airing["ended_at"] or airing["last_seen_at"] or int(time.time())
+    # A film can be split over two airings: its own other half isn't a boundary.
+    other = "(tmdb_id IS NULL OR tmdb_id IS NOT ?)"
+    prev = conn.execute(
+        f"""SELECT MAX(last_seen_at) FROM watch_airings
+            WHERE watch_id = ? AND id != ? AND started_at < ? AND {other}""",
+        (airing["watch_id"], airing["id"], airing["started_at"], airing["tmdb_id"]),
+    ).fetchone()[0]
+    start = airing["started_at"]
+    if prev is not None:
+        start = max(min(start, prev), start - WIDEN_S)
+    following = conn.execute(
+        f"""SELECT MIN(segment_ts) FROM watch_probes
+            WHERE watch_id = ? AND segment_ts > ? AND airing_id IS NOT ?
+              AND kind IN ('movie', 'episode') AND {other}""",
+        (airing["watch_id"], airing["last_seen_at"], airing["id"], airing["tmdb_id"]),
+    ).fetchone()[0]
+    limit = end + WIDEN_S
+    end = max(end, limit if following is None else min(following, limit))
+    return start - PAD_BEFORE_S, end + PAD_AFTER_S
+
+
 def export_airing(
     conn: sqlite3.Connection,
     settings: Settings,
@@ -1434,8 +1493,7 @@ def export_airing(
     """Join the rolling segments covering `airing` (with padding), write its sidecar,
     and enqueue an ingest job. Can also be triggered manually from the UI."""
     seg_dir = watch_segments_dir(settings, watch["id"])
-    start_ts = airing["started_at"] - PAD_BEFORE_S
-    end_ts = (airing["ended_at"] or airing["last_seen_at"] or int(time.time())) + PAD_AFTER_S
+    start_ts, end_ts = export_span(conn, airing)
     found = [
         (s, p)
         for s, p in recorder.segments(seg_dir)
@@ -2000,6 +2058,7 @@ class Watcher(threading.Thread):
             if wid not in active_ids:
                 self.captures.pop(wid).stop()
                 self.started_at.pop(wid, None)
+                self._save_requested(conn, wid)
                 with conn:
                     conn.execute(
                         "UPDATE stream_watches SET status = 'idle', note = NULL WHERE id = ?",
@@ -2247,6 +2306,21 @@ class Watcher(threading.Thread):
             except Exception as e:  # noqa: BLE001
                 log.warning("watch %s: blind fallback failed: %s", watch["stream_name"], e)
         return probe
+
+    def _save_requested(self, conn: sqlite3.Connection, wid: int) -> None:
+        """The watch was stopped: nothing will close its airing any more, so export what
+        there is of one that was to be saved."""
+        w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+        air = w and conn.execute(
+            """SELECT * FROM watch_airings
+               WHERE id = ? AND status = 'watching' AND keep_requested = 1""",
+            (w["current_airing_id"],),
+        ).fetchone()
+        if not air:
+            return
+        finalize_airing(conn, self.s, w, air, ended_at=air["last_seen_at"])
+        with conn:
+            conn.execute("UPDATE stream_watches SET current_airing_id = NULL WHERE id = ?", (wid,))
 
     def _cleanup(self, conn: sqlite3.Connection, w: sqlite3.Row, now: float) -> None:
         wid = w["id"]
