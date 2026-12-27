@@ -75,12 +75,16 @@ def why_not_wanted(
         return "unknown title"
     if t["kind"] != "movie":
         return "not a film"
-    if not (t["animated"] or source_animated):
-        return "not animated"
-    if t["year"] is None:
-        return "no year"
-    if t["year"] >= year_cutoff:
-        return f"from {t['year']}"
+    by_hand = conn.execute(
+        "SELECT 1 FROM want_anyway WHERE title_id = ?", (title_id,)
+    ).fetchone()
+    if not by_hand:
+        if not (t["animated"] or source_animated):
+            return "not animated"
+        if t["year"] is None:
+            return "no year"
+        if t["year"] >= year_cutoff:
+            return f"from {t['year']}"
     other_dub = conn.execute(
         "SELECT 1 FROM want_other_dub WHERE title_id = ?", (title_id,)
     ).fetchone()

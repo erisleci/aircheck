@@ -2132,10 +2132,21 @@ def watch_airing_save(request: Request, aid: int, conn: sqlite3.Connection = Con
     w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (air["watch_id"],)).fetchone()
     if w is None:
         raise HTTPException(404, "no such watch")
+    if watch.request_save(conn, w, air):
+        return back("/watch", f"Will save {air['detected_title'] or 'it'} once it ends.")
     out = watch.export_airing(conn, request.app.state.settings, w, air)
     if out is None:
         return back("/watch", "No buffered segments left for that airing.")
     return back("/watch", f"Saved {out.name} and queued for ingest.")
+
+
+@router.post("/watch/airings/{aid}/unsave")
+def watch_airing_unsave(aid: int, conn: sqlite3.Connection = Conn):
+    air = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (aid,)).fetchone()
+    if air is None:
+        raise HTTPException(404, "no such airing")
+    watch.cancel_save(conn, air)
+    return back("/watch", f"Won't save {air['detected_title'] or 'it'}.")
 
 
 @router.get("/watch/sheets/{wid}/{name}")

@@ -36,9 +36,10 @@ try:
     for r in conn.execute(
         """SELECT a.detected_title, a.detected_year, w.stream_name
            FROM watch_airings a JOIN stream_watches w ON w.id = a.watch_id
-           WHERE a.status = 'watching' AND a.joined_mid = 0
-             AND (a.wanted = 1 OR a.wanted IS NULL)
-             AND w.enabled = 1 AND w.auto_record = 1"""
+           WHERE a.status = 'watching' AND w.enabled = 1
+             AND (a.keep_requested = 1
+                  OR (a.joined_mid = 0 AND w.auto_record = 1
+                      AND (a.wanted = 1 OR a.wanted IS NULL)))"""
     ):
         yr = f" ({r['detected_year']})" if r["detected_year"] else ""
         busy.append(f"watch: {r['detected_title'] or 'Unknown'}{yr} on {r['stream_name']}")
