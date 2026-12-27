@@ -613,6 +613,8 @@ def downloads(request: Request, conn: sqlite3.Connection = Conn):
             return f"Analyze voices in {copy_film(p.get('copy_id'))}"
         if t == "voice_enroll":
             return "Enroll voiceprints & score films"
+        if t == "voice_language":
+            return "Find English songs among the voices"
         if t == "voice_backfill":
             return "Analyze missing films' voices"
         if t == "publish":

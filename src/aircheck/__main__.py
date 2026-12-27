@@ -544,7 +544,7 @@ def watch_cmd(settings: Settings, args: argparse.Namespace) -> None:
 
 def voice_cmd(settings: Settings, args: argparse.Namespace) -> None:
     """Voice-actor recognition: status, models, analyze, or enroll."""
-    from . import db, voice
+    from . import db, services, voice
 
     conn = db.connect(settings.db_path)
     db.migrate(conn)
@@ -584,6 +584,7 @@ def voice_cmd(settings: Settings, args: argparse.Namespace) -> None:
                     force=args.force,
                     threads=args.threads,
                 )
+                voice.check_languages(conn, services.detector(settings).probs, copy_id=cid)
                 print(f"copy #{cid}: {n} speaker clusters")
         elif args.all:
             res = voice.backfill(
@@ -591,6 +592,7 @@ def voice_cmd(settings: Settings, args: argparse.Namespace) -> None:
                 settings.models_dir,
                 limit=args.limit,
                 threads=args.threads,
+                detect=services.detector(settings).probs,
                 progress=lambda *p: print(f"  progress: {p}", flush=True),
             )
             print(

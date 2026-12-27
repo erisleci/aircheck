@@ -422,14 +422,33 @@ def test_voice_job_handlers(settings, monkeypatch):
     monkeypatch.setattr(
         voice,
         "backfill",
-        lambda _c, _m, limit=None, progress=None: (
+        lambda _c, _m, limit=None, detect=None, progress=None: (
             events.append(f"bf:{limit}") or {"analyzed": 1, "failed": 0, "remaining": 0}
+        ),
+    )
+
+    left = [4, 0]
+    monkeypatch.setattr(
+        voice,
+        "check_languages",
+        lambda _c, _d, copy_id=None, budget_s=None, progress=None: (
+            events.append(f"l:{copy_id}")
+            or {"checked": 1, "songs": 0, "remaining": 0 if copy_id else left.pop(0)}
         ),
     )
 
     handlers = services.job_handlers(settings)(conn)
     handlers["voice_analyze"]({"copy_id": data["cid1"], "force": True})
-    assert events == [f"a:{data['cid1']}:True", f"s:{data['cid1']}"]
+    assert events == [f"a:{data['cid1']}:True", f"l:{data['cid1']}", f"s:{data['cid1']}"]
+
+    # goes on in another job while voices are left, then enrols without the songs
+    handlers["voice_language"]({"repeat": True})
+    assert jobs.pending(conn, "voice_language", "repeat", True)
+    conn.execute("DELETE FROM jobs")
+    conn.commit()
+    handlers["voice_language"]({"repeat": True})
+    assert not jobs.pending(conn, "voice_language", "repeat", True)
+    assert jobs.pending(conn, "voice_enroll", "repeat", False)
 
     events.clear()
     handlers["voice_enroll"]({"repeat": True})

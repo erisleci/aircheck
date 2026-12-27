@@ -106,6 +106,12 @@ class WhisperDetector:
             )
         return self._model
 
+    def probs(self, audio) -> dict[str, float]:
+        """Each language's probability for up to 30 s of mono 16 kHz float samples."""
+        with self._lock:
+            _, _, ranked = self._load().detect_language(audio)
+        return dict(ranked)
+
     def __call__(self, path: Path) -> LangResult:
         with self._lock:
             model = self._load()

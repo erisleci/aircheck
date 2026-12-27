@@ -263,7 +263,26 @@ def job_handlers(
             force = bool(payload.get("force", False))
             n = voice.analyze_copy(conn, copy_id, settings.models_dir, force=force)
             if n > 0:
+                voice.check_languages(conn, detector(settings).probs, copy_id=copy_id)
                 voice.score_copy(conn, copy_id)
+
+        def voice_language(payload: dict) -> None:
+            """Voices analysed before their language was checked, ten minutes at a time so
+            that imports and trims get their turn."""
+            from . import voice
+
+            job_id = jobs.current_job()
+            res = voice.check_languages(
+                conn,
+                detector(settings).probs,
+                budget_s=600,
+                progress=_voice_progress(job_id, "checking languages"),
+            )
+            jobs.set_progress(conn, job_id, {"stage": "done", **res})
+            if res["remaining"]:
+                jobs.enqueue(conn, "voice_language", {"repeat": True}, delay_s=60)
+            else:
+                jobs.enqueue(conn, "voice_enroll", {"repeat": False})
 
         def voice_enroll(payload: dict) -> None:
             from . import voice
@@ -299,6 +318,7 @@ def job_handlers(
                 conn,
                 settings.models_dir,
                 limit=payload.get("limit"),
+                detect=detector(settings).probs,
                 progress=_voice_progress(job_id, "analyzing films"),
             )
             jobs.set_progress(conn, job_id, {"stage": "done", **res})
@@ -481,6 +501,7 @@ def job_handlers(
             "check": check,
             "voice_analyze": voice_analyze,
             "voice_enroll": voice_enroll,
+            "voice_language": voice_language,
             "voice_backfill": voice_backfill,
             "publish": publish_job,
             "publish_upload": publish_upload_job,

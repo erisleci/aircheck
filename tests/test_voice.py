@@ -685,6 +685,49 @@ def test_score_copy_scores_a_new_copy_from_the_stored_enrolment(conn, world):
     assert voice.score_copy(conn, 99999) == {"auto": 0, "suggested": 0, "dub_checks": 0}
 
 
+def test_english_songs_are_neither_matched_nor_enrolled(conn, world, monkeypatch):
+    world.training()
+    _, cid = world.film(cast=None, voices=[0, 5, 20], label="unknown")
+    conn.commit()
+    voice.enroll_and_score(conn)
+    rows = voice.list_predictions(conn, statuses=("auto", "suggested"), copy_id=cid)
+    song = next(r for r in rows if r["actor_name"].lower() == "actor f")["cluster_idx"]
+    assert voice.unchecked_voices(conn)[0]["open_match"]
+
+    # the clip start tells the voices apart (see World.clusters)
+    monkeypatch.setattr(
+        voice, "_read_clips", lambda p, clips: np.full(voice.SR, clips[0][0], np.float32)
+    )
+
+    def detect(x):
+        if x[0] == 10.0 * song:
+            return {"en": 0.9, "sq": 0.0}
+        return {"hu": 0.9, "sq": 0.02, "en": 0.03}  # misheard Albanian stays
+
+    assert voice.check_languages(conn, detect, budget_s=0)["checked"] == 0
+    res = voice.check_languages(conn, detect, copy_id=cid)
+    assert res == {"checked": 3, "songs": 1, "remaining": 0}
+    left = voice.list_predictions(conn, statuses=("auto", "suggested"), copy_id=cid)
+    assert "actor f" not in {r["actor_name"].lower() for r in left}
+    assert "actor a" in {r["actor_name"].lower() for r in left}
+    assert voice.copy_voice_info(conn, cid)["songs"] == 1
+    assert song not in voice._load_clusters(conn, cid)[cid]
+    voice.enroll_and_score(conn)
+    again = voice.list_predictions(conn, statuses=("auto", "suggested"), copy_id=cid)
+    assert "actor f" not in {r["actor_name"].lower() for r in again}
+
+
+def test_copy_with_only_songs_loses_its_matches(conn, world, monkeypatch):
+    world.training()
+    _, cid = world.film(cast=None, voices=[0, 5], label="unknown")
+    conn.commit()
+    voice.enroll_and_score(conn)
+    assert voice.list_predictions(conn, statuses=("auto", "suggested"), copy_id=cid)
+    monkeypatch.setattr(voice, "_read_clips", lambda p, clips: np.ones(voice.SR, np.float32))
+    voice.check_languages(conn, lambda x: {"en": 0.9}, copy_id=cid)
+    assert not voice.list_predictions(conn, statuses=("auto", "suggested"), copy_id=cid)
+
+
 def test_strangers_are_not_named(conn, world):
     world.training(14)
     _, cid = world.film(voices=[30, 31, 32, 33])
@@ -803,7 +846,7 @@ def test_listings_have_the_documented_shapes(conn, world):
     assert voice.list_predictions(conn, statuses=("auto", "suggested"), copy_id=999) == []
 
     info = voice.copy_voice_info(conn, cid)
-    assert set(info) == {"clusters", "predictions", "dub_checks"}
+    assert set(info) == {"clusters", "songs", "predictions", "dub_checks"}
     assert info["clusters"] == 4
     assert len(info["predictions"]) == len(rows)
     assert info["dub_checks"] == []

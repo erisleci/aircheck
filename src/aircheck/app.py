@@ -53,6 +53,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if settings.voice_enabled:
                 from . import voice
 
+                # Voices from before songs were told apart get their language checked.
+                if voice.unchecked_voices(conn) and not jobs.pending(
+                    conn, "voice_language", "repeat", True
+                ):
+                    jobs.enqueue(conn, "voice_language", {"repeat": True}, delay_s=60)
                 if not voice.missing_models(settings.models_dir) and not jobs.pending(
                     conn, "voice_enroll", "repeat", True
                 ):
