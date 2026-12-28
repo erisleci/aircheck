@@ -1385,6 +1385,9 @@ def finalize_airing(
         skip_reason = "started mid-stream"
     elif airing["wanted"] == 0:
         skip_reason = f"not wanted: {airing['wanted_reason'] or 'filtered'}"
+    elif airing["wanted"] is None and (airing["detected_year"] or 0) >= settings.year_cutoff:
+        # No TMDB match, so the wanted rule never ran: go by the year the model saw.
+        skip_reason = f"not wanted: from {airing['detected_year']}"
     elif not watch["auto_record"]:
         skip_reason = "auto-record off"
 
