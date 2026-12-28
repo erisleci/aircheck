@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from aircheck import db, epg, recorder, watch
@@ -391,6 +392,47 @@ def test_single_probe_short_flickers_are_dropped(tmp_path: Path):
     assert conn.execute("SELECT count(*) FROM watch_airings").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM watch_probes").fetchone()[0] == 3
     conn.close()
+
+
+@pytest.mark.parametrize(
+    ("year", "keep", "expected"),
+    [
+        (2024, 0, "skipped"),
+        (2013, 0, "skipped"),
+        (2012, 0, "recorded"),
+        (None, 0, "recorded"),
+        (2024, 1, "recorded"),  # Save was pressed
+    ],
+)
+def test_film_without_tmdb_match_goes_by_detected_year(
+    tmp_path: Path, year: int | None, keep: int, expected: str
+):
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+    wid = watch.create_watch(
+        conn,
+        source_id=_add_source(conn, "dedicated"),
+        stream_name="Kids Cinema 2",
+        stream_url="http://example.invalid/live/7708.ts",
+        reserve_provider=True,
+    )
+    t0 = 1_700_000_000
+    aid = conn.execute(
+        """INSERT INTO watch_airings (watch_id, status, detected_title, detected_year, kind,
+               confidence, started_at, last_seen_at, probes, joined_mid, keep_requested)
+           VALUES (?, 'watching', 'Unlisted Film', ?, 'movie', 'medium', ?, ?, 5, 0, ?)""",
+        (wid, year, t0, t0 + 5400, keep),
+    ).lastrowid
+    w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+    airing = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (aid,)).fetchone()
+    got = watch.finalize_airing(
+        conn, s, w, airing, ended_at=t0 + 5400, exporter=lambda *_: tmp_path / "film.ts"
+    )
+    assert got == expected
+    if expected == "skipped":
+        note = conn.execute("SELECT note FROM watch_airings WHERE id = ?", (aid,)).fetchone()[0]
+        assert note == f"not wanted: from {year}"
 
 
 def test_telegram_notifications_on_wanted_and_saved(tmp_path: Path):
