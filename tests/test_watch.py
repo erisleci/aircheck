@@ -1409,3 +1409,124 @@ def test_save_route_on_air(tmp_path: Path):
         assert "once it ends" in r.text and "saves when it ends" in r.text
         r = client.post(f"/watch/airings/{air['id']}/unsave", follow_redirects=True)
         assert "saves when it ends" not in r.text
+
+
+def _split_watch(tmp_path: Path):
+    """A watch plus a prober that records which airings get exported."""
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+    wid = watch.create_watch(
+        conn,
+        source_id=_add_source(conn, "dedicated"),
+        stream_name="Kids Cinema 2",
+        stream_url="http://example.invalid/live/1.ts",
+    )
+    saved: list[str] = []
+
+    def exporter(conn, _s, _w, airing):
+        with conn:
+            conn.execute(
+                "UPDATE watch_airings SET status = 'recorded' WHERE id = ?", (airing["id"],)
+            )
+        saved.append(airing["detected_title"])
+        return tmp_path / "film.ts"
+
+    def probe(minute: int, kind: str = "unknown", title: str | None = None, **kw):
+        ts = 1_700_000_000 + minute * 60
+        kw.setdefault("confidence", "high" if title else "low")
+        w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+        p = watch.ProbeResult(kind=kind, title=title, **kw)
+        return watch.apply_probe(
+            conn, s, w, p, seg_ts=ts, seg_end_ts=ts + 120, now=ts + 140,
+            exporter=exporter, notify=lambda _: True,
+        )
+
+    return conn, probe, saved
+
+
+CAROL = {"kind": "movie", "title": "A Christmas Carol", "tmdb_id": 1, "wanted": True}
+KLAUS = {"kind": "movie", "title": "Klaus", "tmdb_id": 2, "wanted": False}
+
+
+@pytest.mark.parametrize(
+    ("before", "wanted", "expected"),
+    [
+        ("unknown", True, "recorded"),  # recognised half an hour in
+        ("episode", True, "skipped"),  # something else was on until then
+        ("unknown", False, "skipped"),
+    ],
+)
+def test_film_recognised_late_is_not_too_short(
+    tmp_path: Path, before: str, wanted: bool, expected: str
+):
+    conn, probe, _ = _split_watch(tmp_path)
+    probe(0, "episode", "Tom and Jerry")
+    for m in (10, 20, 28):
+        probe(m, before, "Tom and Jerry" if before == "episode" else None)
+    for m in (30, 35, 55):
+        probe(m, **{**CAROL, "wanted": wanted})
+    probe(63, "episode", "Spirit Riding Free")
+    probe(66, "episode", "Spirit Riding Free")
+    row = conn.execute("SELECT * FROM watch_airings").fetchone()
+    assert row["ended_at"] - row["started_at"] < watch.MIN_MOVIE_S
+    assert row["status"] == expected
+    conn.close()
+
+
+def test_misread_in_the_middle_does_not_split_a_film(tmp_path: Path):
+    conn, probe, saved = _split_watch(tmp_path)
+    probe(0, "episode", "Tom and Jerry")
+    probe(10, **CAROL)
+    probe(15, **CAROL)
+    probe(25, **KLAUS)
+    probe(28, **KLAUS)
+    assert saved == []
+    probe(33, **CAROL)
+    cur = probe(36, **CAROL)
+    assert cur["detected_title"] == "A Christmas Carol" and cur["status"] == "watching"
+    probe(60, **CAROL)
+    probe(70, "episode", "Tom and Jerry")
+    probe(73, "episode", "Tom and Jerry")
+    assert saved == ["A Christmas Carol"]
+    rows = conn.execute("SELECT * FROM watch_airings ORDER BY id").fetchall()
+    assert [r["status"] for r in rows] == ["recorded", "skipped"]
+    assert rows[1]["note"] == "misread: A Christmas Carol was still on"
+    conn.close()
+
+
+def test_repeat_long_after_a_film_is_a_new_airing(tmp_path: Path):
+    conn, probe, _ = _split_watch(tmp_path)
+    probe(0, **CAROL)
+    probe(5, **CAROL)
+    probe(10, **KLAUS)
+    probe(13, **KLAUS)
+    probe(100, **CAROL)
+    probe(103, **CAROL)
+    assert conn.execute("SELECT count(*) FROM watch_airings").fetchone()[0] == 3
+    conn.close()
+
+
+def test_unknown_matched_to_the_film_does_not_confirm_a_switch(tmp_path: Path):
+    conn, probe, _ = _split_watch(tmp_path)
+    probe(0, **CAROL)
+    probe(5, **CAROL)
+    probe(25, continues=True)
+    assert probe(45, **KLAUS)["detected_title"] == "A Christmas Carol"
+    assert probe(48, **KLAUS)["detected_title"] == "Klaus"
+    conn.close()
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_one_title_card_does_not_end_a_film_we_want(tmp_path: Path, kept: bool):
+    # A stadium scene in The Pirate Fairy was read as the title card of Pixie Hollow Games.
+    conn, probe, _ = _split_watch(tmp_path)
+    probe(0, **{**CAROL, "wanted": False})
+    with conn:
+        conn.execute("UPDATE watch_airings SET keep_requested = ?", (int(kept),))
+    cur = probe(17, **KLAUS, is_credits=True)
+    assert cur["detected_title"] == ("A Christmas Carol" if kept else "Klaus")
+    if kept:
+        cur = probe(20, **KLAUS)  # read twice: it really changed
+        assert cur["detected_title"] == "Klaus"
+    conn.close()

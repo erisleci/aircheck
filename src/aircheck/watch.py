@@ -54,6 +54,7 @@ FFMPEG = "ffmpeg"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 MIN_MOVIE_S = 45 * 60  # continuous run required to auto-record as a film
+MIN_SEEN_S = 15 * 60  # measured run needed before `possible_run_s` may stand in for it
 MAX_AD_BREAK_S = 15 * 60  # promo/unknown gap tolerated inside one movie
 PAD_BEFORE_S = 180  # padding added before detected start when exporting
 PAD_AFTER_S = 180  # padding added after detected end when exporting
@@ -1203,6 +1204,47 @@ def apply_probe(
             )
         return conn.execute("SELECT * FROM watch_airings WHERE id = ?", (aid,)).fetchone()
 
+    def resume_airing(first_ts: int) -> sqlite3.Row | None:
+        """Reopen this film if it was on just before and was closed too early: a misread
+        in the middle ("Klaus" during a Christmas Carol) splits a film into halves that
+        are each too short. Only a skipped one: a saved first half is already filed."""
+        rows = conn.execute(
+            """SELECT * FROM watch_airings
+               WHERE watch_id = ? AND started_at > ? AND ended_at IS NOT NULL
+               ORDER BY started_at DESC, id DESC""",
+            (wid, seg_ts - CONTINUITY_MAX_RUN_S),
+        ).fetchall()
+        between: list[sqlite3.Row] = []
+        for row in rows:
+            if row["status"] != "skipped" or row["keep_requested"]:
+                return None
+            if _same_programme(row, probe):
+                break
+            between.append(row)
+        else:
+            return None
+        if first_ts - row["ended_at"] > WIDEN_S:
+            return None
+        title = row["detected_title"]
+        with conn:
+            conn.execute(
+                """UPDATE watch_airings
+                   SET status = 'watching', ended_at = NULL, note = NULL,
+                       last_seen_at = ?, probes = probes + 1
+                   WHERE id = ?""",
+                (seg_end_ts, row["id"]),
+            )
+            for b in between:
+                conn.execute(
+                    "UPDATE watch_airings SET note = ? WHERE id = ?",
+                    (f"misread: {title} was still on", b["id"]),
+                )
+            conn.execute(
+                "UPDATE stream_watches SET current_airing_id = ? WHERE id = ?", (row["id"], wid)
+            )
+        log.info("watch %s: %r is still on, reopened", watch["stream_name"], title)
+        return conn.execute("SELECT * FROM watch_airings WHERE id = ?", (row["id"],)).fetchone()
+
     def close_airing(airing: sqlite3.Row, ended_at: int) -> None:
         finalize_airing(
             conn,
@@ -1210,6 +1252,7 @@ def apply_probe(
             watch,
             airing,
             ended_at=ended_at,
+            next_ts=seg_ts,
             exporter=exporter,
         )
         with conn:
@@ -1224,7 +1267,7 @@ def apply_probe(
                 and watch_started_at > 0
                 and seg_ts - watch_started_at <= JOINED_MID_WINDOW_S
             )
-            cur = start_airing(seg_ts, joined_mid=joined_mid)
+            cur = resume_airing(seg_ts) or start_airing(seg_ts, joined_mid=joined_mid)
             record_probe(cur["id"])
             return cur
         record_probe(None)
@@ -1311,14 +1354,24 @@ def apply_probe(
         and probe.confidence == "high"
         and bool(probe.title)
     )
-    prev_confirmed = title_card or (
+    agreed = prev_probe is not None and _same_probe(prev_probe, probe)
+    # Films rarely end this soon, and closing one we want loses the rest of it: a single
+    # reading of another title (even a "title card") is not enough.
+    guarded = (
+        cur["wanted"] == 1 or cur["keep_requested"]
+    ) and seg_ts - cur["started_at"] < MIN_MOVIE_S
+    prev_confirmed = agreed if guarded else title_card or (
         prev_probe is not None
         and (
             _same_probe(prev_probe, probe)
-            or prev_probe["kind"] in ("promo", "blank", "unknown")
+            or (
+                prev_probe["kind"] in ("promo", "blank", "unknown")
+                # An unknown the continuity check matched to `cur` is no gap.
+                and prev_probe["airing_id"] != cur["id"]
+            )
         )
     )
-    if cur["probes"] >= 2 and not prev_confirmed:
+    if (guarded or cur["probes"] >= 2) and not prev_confirmed:
         if miss_span_s() < MAX_AD_BREAK_S:
             record_probe(None)
             return cur
@@ -1329,7 +1382,9 @@ def apply_probe(
         )
         close_airing(cur, end_ts)
         if probe.kind == "movie" and probe.title and probe.confidence in ("high", "medium"):
-            new_cur = start_airing(end_ts, joined_mid=False, initial_probes=1)
+            new_cur = resume_airing(seg_ts) or start_airing(
+                end_ts, joined_mid=False, initial_probes=1
+            )
             record_probe(new_cur["id"])
             return new_cur
         record_probe(None)
@@ -1348,7 +1403,7 @@ def apply_probe(
     )
     close_airing(cur, boundary)
     if probe.kind == "movie" and probe.confidence in ("high", "medium"):
-        new_cur = start_airing(
+        new_cur = resume_airing(first_new_ts) or start_airing(
             boundary, joined_mid=False, initial_probes=2 if confirmed_on_switch else 1
         )
         record_probe(new_cur["id"])
@@ -1365,10 +1420,12 @@ def finalize_airing(
     airing: sqlite3.Row,
     *,
     ended_at: int,
+    next_ts: int | None = None,
     exporter: Callable[[sqlite3.Connection, Settings, sqlite3.Row, sqlite3.Row], Path | None]
     | None = None,
 ) -> str:
-    """Close a watching airing: export & queue ingest if it qualifies, else mark skipped."""
+    """Close a watching airing: export & queue ingest if it qualifies, else mark skipped.
+    `next_ts` is when the probe that closed it was taken."""
     duration_s = max(0, ended_at - airing["started_at"])
     with conn:
         conn.execute("UPDATE watch_airings SET ended_at = ? WHERE id = ?", (ended_at, airing["id"]))
@@ -1379,7 +1436,12 @@ def finalize_airing(
         pass  # saved by hand: none of the rules below apply
     elif airing["kind"] != "movie":
         skip_reason = f"not a film ({airing['kind']})"
-    elif duration_s < MIN_MOVIE_S:
+    elif duration_s < MIN_MOVIE_S and not (
+        airing["wanted"] == 1
+        and airing["confidence"] == "high"
+        and duration_s >= MIN_SEEN_S
+        and possible_run_s(conn, airing, next_ts) >= MIN_MOVIE_S
+    ):
         skip_reason = f"too short ({duration_s // 60} min)"
     elif airing["joined_mid"]:
         skip_reason = "started mid-stream"
@@ -1483,6 +1545,45 @@ def export_span(conn: sqlite3.Connection, airing: sqlite3.Row) -> tuple[int, int
     limit = end + WIDEN_S
     end = max(end, limit if following is None else min(following, limit))
     return start - PAD_BEFORE_S, end + PAD_AFTER_S
+
+
+def possible_run_s(
+    conn: sqlite3.Connection, airing: sqlite3.Row, next_ts: int | None = None
+) -> int:
+    """The longest a closed airing can have run: from the last time another programme was
+    identified before it to the first time one was after it. The measured run starts at
+    the first probe that recognised the film, which can be half an hour in."""
+    other = "(a.tmdb_id IS NULL OR a.tmdb_id IS NOT :tmdb)"
+    ids = {
+        "watch": airing["watch_id"],
+        "id": airing["id"],
+        "tmdb": airing["tmdb_id"],
+        "start": airing["started_at"],
+        "seen": airing["last_seen_at"],
+    }
+    start, end = airing["started_at"], airing["ended_at"]
+    prev = conn.execute(
+        f"""SELECT MAX(t) FROM (
+                SELECT a.last_seen_at AS t FROM watch_airings a
+                WHERE a.watch_id = :watch AND a.id != :id AND a.started_at < :start AND {other}
+                UNION ALL
+                SELECT a.segment_ts + {2 * recorder.SEGMENT_S} FROM watch_probes a
+                WHERE a.watch_id = :watch AND a.airing_id IS NULL AND a.segment_ts < :start
+                  AND a.kind IN ('movie', 'episode') AND {other})""",
+        ids,
+    ).fetchone()[0]
+    if prev is not None:
+        start = max(min(start, prev), start - WIDEN_S)
+    following = conn.execute(
+        f"""SELECT MIN(a.segment_ts) FROM watch_probes a
+            WHERE a.watch_id = :watch AND a.segment_ts > :seen AND a.airing_id IS NOT :id
+              AND a.kind IN ('movie', 'episode') AND {other}""",
+        ids,
+    ).fetchone()[0]
+    after = [t for t in (following, next_ts) if t is not None]
+    if after:
+        end = max(end, min(*after, end + WIDEN_S))
+    return end - start
 
 
 def export_airing(
