@@ -204,3 +204,35 @@ def test_search_tries_the_year_first(conn):
 
     r = Matcher(conn, Buried()).match(Query(title_en="Shrek", year=2001))
     assert r.status == "matched"
+
+
+MINES = "King Solomon's Mines"
+MINES_1985 = TmdbMovie(9838, MINES, MINES, 1985, [28, 12, 35], None, 2.9)
+MINES_1986 = TmdbMovie(272271, MINES, MINES, 1986, [16], None, 0.4)
+
+
+def test_animation_picks_between_films_of_one_name(conn):
+    def match(movies, year, animated):
+        q = Query(title_en=MINES, year=year, animated=animated, source="watch")
+        return Matcher(conn, FakeTmdb(movies)).match(q)
+
+    both = [MINES_1985, MINES_1986]
+    # Nobody saw the picture: a year of tolerance leaves both, so a person decides.
+    assert match(both, 1986, None).status == "review"
+    # Without a year the cartoon is at least the first candidate.
+    assert match(both, None, True).candidates[0].tmdb_id == 272271
+    # Off by one towards the live-action film, still the cartoon.
+    assert title(conn, match(both, 1985, True).title_id)["tmdb_id"] == 272271
+    # Its alias doesn't stand in the way of the live-action film's.
+    assert title(conn, match(both, 1985, False).title_id)["tmdb_id"] == 9838
+
+
+def test_a_cartoon_is_never_a_live_action_film(conn):
+    q = Query(title_en=MINES, year=1985, source="watch")
+    live = Matcher(conn, FakeTmdb([MINES_1985])).match(q)
+    assert live.status == "matched"
+    q.animated = True  # the alias just learned must not decide it either
+    assert Matcher(conn, FakeTmdb([MINES_1985])).match(q).status == "none"
+    no_genres = replace(MINES_1986, genre_ids=[])
+    res = Matcher(conn, FakeTmdb([MINES_1985, no_genres])).match(q)
+    assert title(conn, res.title_id)["tmdb_id"] == 272271

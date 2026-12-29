@@ -44,6 +44,7 @@ class Query:
     title_en: str | None = None
     original_title: str | None = None
     year: int | None = None
+    animated: bool | None = None  # only for sources that have seen the picture
     source: str = "unknown"  # alias provenance: epg:xmltv, manual, plugin:..., ...
 
     def titles(self) -> list[str]:
@@ -84,6 +85,21 @@ def _year_ok(query_year: int | None, cand_year: int | None) -> bool:
         and cand_year is not None
         and abs(query_year - cand_year) <= YEAR_TOLERANCE
     )
+
+
+def _could_be(q: Query, m: TmdbMovie) -> bool:
+    """False for a live-action film when the source saw a cartoon. TMDB lists some obscure
+    cartoons without any genre; those stay in."""
+    return not q.animated or m.animated or not m.genre_ids
+
+
+def _narrow(q: Query, hits: list[TmdbMovie]) -> list[TmdbMovie]:
+    """Pick between films of the same name from about the same year, when the source saw
+    the picture: "King Solomon's Mines" is a 1985 live-action film and a 1986 cartoon."""
+    if q.animated is None or len(hits) < 2:
+        return hits
+    hits = [m for m in hits if m.animated == q.animated] or hits
+    return [m for m in hits if m.year == q.year] or hits
 
 
 def _best_score(query_norms: list[str], cand_titles: list[str]) -> float:
@@ -131,7 +147,7 @@ class Matcher:
             return MatchResult(status="none")
 
         # 1. aliases
-        title_id = self._alias_lookup(norms, q.year)
+        title_id = self._alias_lookup(norms, q.year, q.animated)
         if title_id is not None:
             self._add_aliases(title_id, q)
             return MatchResult(status="matched", title_id=title_id, method="alias", confidence=1.0)
@@ -159,12 +175,18 @@ class Matcher:
                 for m in results
                 if _best_score(norms, [m.title, m.original_title]) == 100.0
                 and _year_ok(q.year, m.year)
+                and _could_be(q, m)
             ]
+            hits = _narrow(q, hits)
             if len(hits) == 1:
                 return self._accept(hits[0].tmdb_id, q, method, 1.0, pool)
 
         # 4. Fuzzy over every candidate's titles in every language.
-        ranked = sorted(pool.values(), key=lambda m: m.popularity, reverse=True)[:MAX_CANDIDATES]
+        ranked = sorted(
+            (m for m in pool.values() if _could_be(q, m)),
+            key=lambda m: (q.animated is not None and m.animated == q.animated, m.popularity),
+            reverse=True,
+        )[:MAX_CANDIDATES]
         detailed: list[tuple[TmdbMovie, float]] = []
         for i, m in enumerate(ranked):
             if i < MAX_DETAILS:
@@ -177,6 +199,8 @@ class Matcher:
             detailed.append((m, _best_score(norms, m.all_titles)))
 
         hits = [(m, s) for m, s in detailed if s >= FUZZY_THRESHOLD and _year_ok(q.year, m.year)]
+        narrowed = _narrow(q, [m for m, _ in hits])
+        hits = [(m, s) for m, s in hits if m in narrowed]
         if len(hits) == 1:
             m, s = hits[0]
             return self._accept(m.tmdb_id, q, "fuzzy", s / 100, pool)
@@ -257,13 +281,18 @@ class Matcher:
             found += [m for m in more if m.tmdb_id not in seen]
         return found
 
-    def _alias_lookup(self, norms: list[str], year: int | None) -> int | None:
+    def _alias_lookup(
+        self, norms: list[str], year: int | None, animated: bool | None = None
+    ) -> int | None:
         placeholders = ",".join("?" * len(norms))
         rows = self.conn.execute(
-            f"""SELECT DISTINCT t.id, t.year FROM aliases a JOIN titles t ON t.id = a.title_id
+            f"""SELECT DISTINCT t.id, t.year, t.animated
+                FROM aliases a JOIN titles t ON t.id = a.title_id
                 WHERE a.alias_norm IN ({placeholders}) AND t.kind = 'movie'""",
             norms,
         ).fetchall()
+        if animated is not None:  # the other kind of the same name may be on TMDB
+            rows = [r for r in rows if bool(r["animated"]) == animated]
         if len(rows) == 1:
             r = rows[0]
             # A year that clearly disagrees means a remake, not this film.

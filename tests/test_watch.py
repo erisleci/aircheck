@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from aircheck import db, epg, recorder, watch
 from aircheck.app import create_app
 from aircheck.config import Settings
+from aircheck.tmdb import TmdbMovie
 from aircheck.wanted import why_not_wanted
 
 
@@ -1905,4 +1906,115 @@ def test_unknown_stretch_routes(tmp_path: Path, monkeypatch):
         r = client.post(f"/watch/unknown/{other}/dismiss")
         assert f"/watch/unknown/{other}/save" not in r.text
         assert client.post(f"/watch/unknown/{uid}/save", data=link).status_code == 404
+    conn.close()
+
+
+SURE = {**CAROL, "confidence": "high"}
+GUESS = {**KLAUS, "confidence": "medium"}
+
+
+def test_a_guess_does_not_replace_a_sure_title(tmp_path: Path):
+    # One reading of the credits, then "Five Weeks in a Balloon" (medium) took over.
+    conn, probe, _ = _split_watch(tmp_path)
+    probe(0, **{**SURE, "wanted": False}, is_credits=True)
+    assert probe(5, **GUESS)["detected_title"] == "A Christmas Carol"
+    assert probe(8, **GUESS)["detected_title"] == "A Christmas Carol"
+    # No sign of the film for 15 min: it was a real switch.
+    assert probe(21, **GUESS)["detected_title"] == "Klaus"
+    conn.close()
+
+
+def test_a_repeated_guess_ends_a_film_that_ran_its_length(tmp_path: Path):
+    conn, probe, _ = _split_watch(tmp_path)
+    probe(0, **SURE)
+    probe(40, **SURE)
+    assert probe(60, **GUESS)["detected_title"] == "A Christmas Carol"
+    assert probe(63, **GUESS)["detected_title"] == "Klaus"
+    conn.close()
+
+
+def _ask_continuity(tmp_path: Path, monkeypatch, conn, minute: int, answer, **reading):
+    """check_continuity with the pictures left out; returns (probe, was the model asked)."""
+    asked: list[Path] = []
+
+    class Det:
+        def same_programme(self, p: Path):
+            asked.append(p)
+            return watch.ContinuityResult(*answer, "same faces")
+
+    monkeypatch.setattr(watch, "_continuity_reference_segments", lambda *a: [tmp_path])
+    monkeypatch.setattr(watch, "build_contact_sheet", lambda *a, **k: (tmp_path / "r.jpg", 6))
+    monkeypatch.setattr(watch, "stack_sheets", lambda *a: tmp_path / "s.jpg")
+    w = conn.execute("SELECT * FROM stream_watches").fetchone()
+    p = watch.ProbeResult(**reading, raw_json=json.dumps({"title": reading["title"]}))
+    now = 1_700_000_000 + minute * 60
+    out = watch.check_continuity(conn, w, p, tmp_path / "x.jpg", tmp_path, Det(), now)
+    return out, bool(asked)
+
+
+def test_same_pictures_set_a_guess_aside(tmp_path: Path, monkeypatch):
+    conn, probe, _ = _split_watch(tmp_path)
+    probe(0, **SURE)
+
+    def ask(minute, answer, **reading):
+        return _ask_continuity(tmp_path, monkeypatch, conn, minute, answer, **reading)
+
+    out, _ = ask(5, (True, "high"), **GUESS)
+    assert (out.kind, out.title, out.tmdb_id, out.continues) == ("unknown", None, None, True)
+    assert "Klaus" in out.reasoning
+    for answer in ((True, "medium"), (False, "high")):  # lookalikes got a medium yes
+        out, asked = ask(5, answer, **GUESS)
+        assert asked and out.title == "Klaus" and not out.continues
+    # The film itself, and a title read for sure (perhaps a sequel), are not asked about.
+    assert not ask(5, (True, "high"), **SURE)[1]
+    assert not ask(5, (True, "high"), **{**KLAUS, "confidence": "high"})[1]
+
+    # Set aside once, the same guess again after 45 min is believed.
+    probe(50, continues=True, raw_json='{"title": "Klaus"}')
+    assert not ask(55, (True, "high"), **GUESS)[1]
+    conn.close()
+
+
+def test_a_guessed_film_gets_its_real_name(tmp_path: Path, monkeypatch):
+    conn, probe, _ = _split_watch(tmp_path)
+    first = probe(0, **GUESS)
+    out, _ = _ask_continuity(tmp_path, monkeypatch, conn, 5, (True, "high"), **SURE)
+    assert out.renames and out.title == "A Christmas Carol"
+    cur = probe(5, **SURE, renames=True)
+    assert cur["id"] == first["id"] and cur["started_at"] == first["started_at"]
+    assert (cur["detected_title"], cur["tmdb_id"], cur["wanted"]) == ("A Christmas Carol", 1, 1)
+    # Not when Save was pressed on it, nor once it has run a film's length.
+    with conn:
+        conn.execute("UPDATE watch_airings SET confidence = 'medium', keep_requested = 1")
+    klaus = {**KLAUS, "confidence": "high"}
+    assert not _ask_continuity(tmp_path, monkeypatch, conn, 9, (True, "high"), **klaus)[1]
+    with conn:
+        conn.execute("UPDATE watch_airings SET keep_requested = 0")
+    assert not _ask_continuity(tmp_path, monkeypatch, conn, 50, (True, "high"), **klaus)[1]
+    conn.close()
+
+
+def test_what_the_model_saw_reaches_the_matcher(tmp_path: Path):
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+
+    class Tmdb:
+        films = [
+            TmdbMovie(9838, "King Solomon's Mines", "King Solomon's Mines", 1985, [28], None, 2.9),
+            TmdbMovie(272271, "King Solomon's Mines", "King Solomon's Mines", 1986, [16]),
+        ]
+
+        def search_movie(self, query, language="en-US", year=None):
+            return [m for m in self.films if year in (None, m.year)]
+
+        def movie_details(self, tmdb_id):
+            return next(m for m in self.films if m.tmdb_id == tmdb_id)
+
+    p = watch.parse_detection_json(
+        '{"kind": "movie", "title": "King Solomon\'s Mines", "year": 1986, "animated": true,'
+        ' "confidence": "high", "is_credits": true, "reasoning": ""}'
+    )
+    out = watch.resolve_probe(conn, s, p, tmdb=Tmdb())
+    assert (out.tmdb_id, out.resolved_year, out.wanted) == (272271, 1986, True)
     conn.close()
