@@ -104,6 +104,10 @@ Thirty minutes before a scheduled recording, a 20-second test clip verifies stre
 
 When a spare connection is free, a second capture records the same channel from another source. When the recording window closes, the recorder aligns every segment boundary against the backup capture using 8-second audio fingerprints instead of wall-clock timestamps. It cuts missing stretches from the backup, re-encodes only those short patches to match the main stream's codecs, resolution, interlacing, and sample rate, and trims duplicated heads after reconnects.
 
+The joined file is checked against the length of its parts, because ffmpeg can stop halfway and still report success; a join that fails is tried again 5 minutes later with the segments kept. Ingest likewise checks that a remux is as long as its source before the source is deleted. A film saved from a channel watch carries its gaps too: more than a minute lost inside it marks the copy `suspect`.
+
+When the guide replaces the programme in a slot, its film match is made again and a scheduled recording follows the new times. One the wanted rule made is dropped if the new film isn't wanted; one asked for by hand stays. A TMDB lookup that failed is not stored as "no such film", and a real "no such film" is asked again after a week. When channels can't be read, the next try comes sooner, and the second failure in a row sends one Telegram message.
+
 ### Timeline audio fingerprinting
 
 `fingerprint.py` solves timestamp drift in Chromaprint. Plain Chromaprint closes up missing audio packets and decoder drops, drifting minutes off the video clock on degraded streams. `fingerprint.compute(..., timeline=True)` does three things:
