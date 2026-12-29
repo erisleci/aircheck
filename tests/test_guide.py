@@ -190,6 +190,13 @@ def test_recorder_fails_without_segments(conn, settings):
     assert r["status"] == "failed" and "wasn't running" in r["note"]
 
 
+def guide_text(client, query=""):
+    """Today and tomorrow: late in the evening, a film an hour ahead is tomorrow's."""
+    pages = [client.get(f"/guide?day={d}{query}") for d in (0, 1)]
+    assert all(r.status_code == 200 for r in pages)
+    return "".join(r.text for r in pages)
+
+
 def test_guide_page_and_record_button(settings):
     import time
 
@@ -206,10 +213,9 @@ def test_guide_page_and_record_button(settings):
             [show("Mbreti Luan", now + 3600, 90, original="The Lion King", year=1994),
              show("Sfungjerbob", now + 600, 20)], now,
         )  # fmt: skip
-        r = client.get("/guide")
-        assert r.status_code == 200
-        assert "Mbreti Luan" in r.text and "Sfungjerbob" not in r.text
-        assert "Sfungjerbob" in client.get("/guide?all=1").text
+        text = guide_text(client)
+        assert "Mbreti Luan" in text and "Sfungjerbob" not in text
+        assert "Sfungjerbob" in guide_text(client, "&all=1")
         pid = conn.execute("SELECT id FROM epg_programmes WHERE kind = 'movie'").fetchone()[0]
         r = client.post(f"/guide/{pid}/record", data={"back_to": "/guide?day=0"})
         assert r.status_code == 200 and "will be recorded" in r.text
@@ -998,7 +1004,7 @@ def test_guide_test_now_button(settings):
         epg.store(conn, settings, "cufo", [show("Mbreti Luan", now + 7200, 90, year=1994)], now)
         pid = conn.execute("SELECT id FROM epg_programmes").fetchone()[0]
         rid, _ = epg.schedule(conn, settings, pid, now=now)
-        assert "Test now" in client.get("/guide").text
+        assert "Test now" in guide_text(client)
         r = client.post(f"/recordings/{rid}/test", data={"back_to": "/guide"})
         assert "Testing the channel" in r.text and "Test queued" in r.text
         client.post(f"/recordings/{rid}/test", data={"back_to": "/guide"})
