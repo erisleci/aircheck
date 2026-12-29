@@ -2055,7 +2055,11 @@ def watch_page(request: Request, conn: sqlite3.Connection = Conn):
             }
         )
     airings = [
-        {**dict(a), "link": _airing_link(conn, a)}
+        {
+            **dict(a),
+            "link": _airing_link(conn, a),
+            "saved_by": a["ended_at"] + watch.EXPORT_AFTER_S if watch.is_ending(a) else None,
+        }
         for a in conn.execute(
             """SELECT a.*, w.stream_name FROM watch_airings a
                JOIN stream_watches w ON w.id = a.watch_id
@@ -2164,6 +2168,14 @@ def watch_probe_now(request: Request, wid: int, conn: sqlite3.Connection = Conn)
 
 @router.post("/watch/{wid}/delete")
 def watch_delete(wid: int, conn: sqlite3.Connection = Conn):
+    ending = conn.execute(
+        """SELECT detected_title FROM watch_airings
+           WHERE watch_id = ? AND status = 'watching' AND ended_at IS NOT NULL""",
+        (wid,),
+    ).fetchone()
+    if ending:
+        title = ending["detected_title"] or "A film"
+        return back("/watch", f"Not removed: {title} is still being saved from it.")
     with conn:
         r = conn.execute(
             "DELETE FROM stream_watches WHERE id = ? RETURNING stream_name", (wid,)

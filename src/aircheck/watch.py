@@ -59,6 +59,12 @@ MAX_AD_BREAK_S = 15 * 60  # promo/unknown gap tolerated inside one movie
 PAD_BEFORE_S = 180  # padding added before detected start when exporting
 PAD_AFTER_S = 180  # padding added after detected end when exporting
 WIDEN_S = 35 * 60  # how far an export may reach past a guessed boundary (see export_span)
+# A film that seems over is saved only once it can no longer be reopened (WIDEN_S after its
+# end), plus the time a late probe may take.
+EXPORT_AFTER_S = WIDEN_S + 10 * 60
+EXPORT_RETRY_S = 10 * 60  # wait after an export that failed
+EXPORT_TRIES = 3
+SERIES_MAX_S = 110 * 60  # how long "an episode of X" still counts as the saved film "X: …"
 JOINED_MID_WINDOW_S = 6 * 60  # airing starting this soon after capture boot = mid-stream
 SHEET_KEEP_S = 48 * 3600  # keep contact-sheet JPEGs for inspection
 FRAME_MIN_DETAIL = 8.0  # std below this is flat (black/fade)
@@ -1007,6 +1013,19 @@ def _same_programme(airing: sqlite3.Row, probe: ProbeResult) -> bool:
     return _years_compatible(airing["detected_year"], probe.resolved_year or probe.year)
 
 
+def _names_its_series(airing: sqlite3.Row, probe: ProbeResult) -> bool:
+    """Whether `probe` calls the film an episode of the series it belongs to: "Lucky Luke"
+    during "Lucky Luke: The Ballad of the Daltons"."""
+    film = normalize(airing["detected_title"] or "")
+    show = normalize(probe.resolved_title or probe.title or "")
+    return probe.kind == "episode" and len(show) >= 4 and f" {show} " in f" {film} "
+
+
+def is_ending(airing: sqlite3.Row) -> bool:
+    """Over as far as we can tell and to be saved, but it may still turn out to be on."""
+    return airing["status"] == "watching" and airing["ended_at"] is not None
+
+
 def _same_probe(row: sqlite3.Row, probe: ProbeResult) -> bool:
     if row["kind"] != probe.kind:
         return False
@@ -1131,8 +1150,6 @@ def apply_probe(
     now: int,
     watch_started_at: int = 0,
     seg_dir: Path | None = None,
-    exporter: Callable[[sqlite3.Connection, Settings, sqlite3.Row, sqlite3.Row], Path | None]
-    | None = None,
     notify: Callable[[str], bool] | None = None,
 ) -> sqlite3.Row | None:
     """Record `probe` into `watch_probes` and advance `watch_airings` for `watch`.
@@ -1213,7 +1230,7 @@ def apply_probe(
     def resume_airing(first_ts: int) -> sqlite3.Row | None:
         """Reopen this film if it was on just before and was closed too early: a misread
         in the middle ("Klaus" during a Christmas Carol) splits a film into halves that
-        are each too short. Only a skipped one: a saved first half is already filed."""
+        are each too short. Not one that was saved already: its first half is filed."""
         rows = conn.execute(
             """SELECT * FROM watch_airings
                WHERE watch_id = ? AND started_at > ? AND ended_at IS NOT NULL
@@ -1222,10 +1239,13 @@ def apply_probe(
         ).fetchall()
         between: list[sqlite3.Row] = []
         for row in rows:
-            if row["status"] != "skipped" or row["keep_requested"]:
+            ending = is_ending(row)
+            if not ending and (row["status"] != "skipped" or row["keep_requested"]):
                 return None
             if _same_programme(row, probe):
                 break
+            if ending:
+                return None  # a film of its own came after it
             between.append(row)
         else:
             return None
@@ -1259,7 +1279,7 @@ def apply_probe(
             airing,
             ended_at=ended_at,
             next_ts=seg_ts,
-            exporter=exporter,
+            wait=True,
         )
         with conn:
             conn.execute(
@@ -1331,10 +1351,17 @@ def apply_probe(
             return 0
         return max(0, seg_ts - int(first_miss))
 
-    if probe.kind in ("promo", "blank", "unknown") or not probe.title:
-        if probe.continues:
-            # The continuity check matched these frames to the open film: keep it open,
-            # but don't count an identification (probes/confidence stay as they are).
+    # ---- Case 3: promo / blank / unknown (possible ad break or end of movie) ----
+    # Somebody pressed Save on this film, so its own series' name is no reason to end it.
+    in_series = (
+        cur["keep_requested"]
+        and _names_its_series(cur, probe)
+        and seg_ts - cur["started_at"] < SERIES_MAX_S
+    )
+    if in_series or probe.kind in ("promo", "blank", "unknown") or not probe.title:
+        if in_series or probe.continues:
+            # These frames were matched to the open film: keep it open, but don't count an
+            # identification (probes/confidence stay as they are).
             with conn:
                 conn.execute(
                     "UPDATE watch_airings SET last_seen_at = ? WHERE id = ?",
@@ -1427,11 +1454,13 @@ def finalize_airing(
     *,
     ended_at: int,
     next_ts: int | None = None,
+    wait: bool = False,
     exporter: Callable[[sqlite3.Connection, Settings, sqlite3.Row, sqlite3.Row], Path | None]
     | None = None,
 ) -> str:
     """Close a watching airing: export & queue ingest if it qualifies, else mark skipped.
-    `next_ts` is when the probe that closed it was taken."""
+    `next_ts` is when the probe that closed it was taken. With `wait`, one that qualifies
+    is left ending (see `is_ending`) for the watcher to export after EXPORT_AFTER_S."""
     duration_s = max(0, ended_at - airing["started_at"])
     with conn:
         conn.execute("UPDATE watch_airings SET ended_at = ? WHERE id = ?", (ended_at, airing["id"]))
@@ -1485,6 +1514,9 @@ def finalize_airing(
         )
         return "skipped"
 
+    if wait:
+        log.info("watch %s: %r seems over", watch["stream_name"], airing["detected_title"])
+        return "ending"
     export_fn = exporter or export_airing
     out = export_fn(conn, settings, watch, airing)
     if out is None:
@@ -1495,6 +1527,15 @@ def finalize_airing(
             )
         return "failed"
     return "recorded"
+
+
+def due_exports(conn: sqlite3.Connection, now: float) -> list[sqlite3.Row]:
+    """Ended films that can no longer be reopened, oldest first."""
+    return conn.execute(
+        """SELECT * FROM watch_airings WHERE status = 'watching' AND ended_at <= ?
+           ORDER BY ended_at""",
+        (int(now) - EXPORT_AFTER_S,),
+    ).fetchall()
 
 
 def _unidentified(p: sqlite3.Row) -> bool:
@@ -1634,7 +1675,7 @@ def request_save(conn: sqlite3.Connection, watch: sqlite3.Row, airing: sqlite3.R
             and airing["ended_at"] is None
             and watch["current_airing_id"] == airing["id"]
             and bool(watch["enabled"])
-        )
+        ) or is_ending(airing)
         if on_air:
             conn.execute(
                 "UPDATE watch_airings SET keep_requested = 1 WHERE id = ?", (airing["id"],)
@@ -2237,6 +2278,11 @@ class Watcher(threading.Thread):
         self._force_probe: set[int] = set()
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="watch-probe")
+        # Films being saved, by watch: one at a time, and never beside a probe of the same
+        # watch, which could reopen the film.
+        self.exporting: dict[int, tuple[int, Future]] = {}
+        self._export_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="watch-export")
+        self._export_failed: dict[int, tuple[int, float]] = {}  # airing -> tries, retry at
         self.stop_event = threading.Event()
 
     def trigger_probe(self, watch_id: int) -> None:
@@ -2264,6 +2310,7 @@ class Watcher(threading.Thread):
             for c in self.captures.values():
                 c.stop()
             self._pool.shutdown(wait=False)
+            self._export_pool.shutdown(wait=False, cancel_futures=True)
             conn.close()
 
     def _slot_checker(self, conn: sqlite3.Connection) -> Callable[[int, recorder.Capture], bool]:
@@ -2358,10 +2405,53 @@ class Watcher(threading.Thread):
                     fut.result()
                 except Exception:  # noqa: BLE001
                     log.exception("watch #%d: probe failed", wid)
+        self._export_ended(conn, now)
+
+    def _export_ended(self, conn: sqlite3.Connection, now: float) -> None:
+        """Save the films that are certainly over. They wait in the catalog, so a restart
+        in between (or halfway through one) only delays them."""
+        for wid, (aid, fut) in list(self.exporting.items()):
+            if not fut.done():
+                continue
+            del self.exporting[wid]
+            err = fut.exception()
+            if err is None:
+                self._export_failed.pop(aid, None)
+                continue
+            tries = self._export_failed.get(aid, (0, 0.0))[0] + 1
+            log.error("watch #%d: saving airing %d failed (try %d)", wid, aid, tries, exc_info=err)
+            self._export_failed[aid] = (tries, now + EXPORT_RETRY_S)
+            if tries >= EXPORT_TRIES:
+                self._export_failed.pop(aid)
+                with conn:
+                    conn.execute(
+                        "UPDATE watch_airings SET status = 'failed', note = ? WHERE id = ?",
+                        (f"could not be saved: {err}"[:300], aid),
+                    )
+        for air in due_exports(conn, now):
+            wid = air["watch_id"]
+            retry_at = self._export_failed.get(air["id"], (0, 0.0))[1]
+            if wid in self.inflight or wid in self.exporting or now < retry_at:
+                continue
+            fut = self._export_pool.submit(self._run_export, air["id"], int(now))
+            self.exporting[wid] = (air["id"], fut)
+
+    def _run_export(self, airing_id: int, now: int) -> None:
+        conn = self._connect()
+        try:
+            air = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (airing_id,)).fetchone()
+            if air is None or not is_ending(air):
+                return
+            w = conn.execute(
+                "SELECT * FROM stream_watches WHERE id = ?", (air["watch_id"],)
+            ).fetchone()
+            finalize_airing(conn, self.s, w, air, ended_at=air["ended_at"], next_ts=now)
+        finally:
+            conn.close()
 
     def _maybe_probe(self, conn: sqlite3.Connection, w: sqlite3.Row, now: float) -> None:
         wid = w["id"]
-        if wid in self.inflight:
+        if wid in self.inflight or wid in self.exporting:
             return
         with self._lock:
             forced = wid in self._force_probe
@@ -2579,6 +2669,13 @@ class Watcher(threading.Thread):
             ).fetchone()
             if air is not None:
                 keep_from = min(keep_from, air["started_at"] - PAD_BEFORE_S - 120)
+        ending = conn.execute(
+            """SELECT MIN(started_at) FROM watch_airings
+               WHERE watch_id = ? AND status = 'watching' AND ended_at IS NOT NULL""",
+            (wid,),
+        ).fetchone()[0]
+        if ending is not None:  # not saved yet
+            keep_from = min(keep_from, ending - WIDEN_S - PAD_BEFORE_S - 120)
         seg_dir = watch_segments_dir(self.s, wid)
         for s, p in recorder.segments(seg_dir):
             if s < keep_from:
