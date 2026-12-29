@@ -10,6 +10,8 @@
 .form .go { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .form .check { flex-direction: row; align-items: center; gap: 8px; color: var(--ink); }
 .sheet { width: 220px; border-radius: 4px; border: 1px solid var(--line); background: var(--chip); display: block; }
+.strip { display: flex; gap: 8px; overflow-x: auto; margin-top: 8px; }
+.strip a { flex: none; }
 .off { opacity: .6; }
 .live { margin-top: 10px; }
 .live video { width: 100%; max-width: 720px; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; display: block; }
@@ -141,6 +143,36 @@
   <div class="empty">No continuous channel watches yet. Add one below.</div>
 {% endfor %}
 </div>
+
+{% if unknowns %}
+<h2 id="unknown">Not identified</h2>
+<p class="sub">Long enough for a film, but nobody could tell what was on. If the frames show one you want, paste its TMDB link to save it.</p>
+<div class="card list">
+{% for u in unknowns %}
+  <div class="row">
+    <div class="grow" style="min-width:0">
+      <span class="title">{{ u.stream_name }}</span>
+      <span class="pill">{{ (u.ended_at - u.started_at)|span }}</span>
+      <div class="small muted">{{ when(u.started_at) }} to {{ when(u.ended_at) }} · can be saved until {{ when(u.until) }}</div>
+      <div class="strip">
+        {% for f in u.sheets %}
+        <a href="{{ f.url }}" target="_blank"><img class="sheet" loading="lazy" src="{{ f.url }}" alt="Frames around {{ when(f.at) }}"><span class="small muted">{{ when(f.at) }}{% if f.guess %} · guess: {{ f.guess }}{% endif %}</span></a>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="actions">
+      <form class="inline" method="post" action="/watch/unknown/{{ u.id }}/save">
+        <input type="text" name="tmdb_id" placeholder="TMDB link or ID" aria-label="TMDB link or ID" required>
+        <button title="Join buffered segments and send to ingest">Save</button>
+      </form>
+      <form class="inline" method="post" action="/watch/unknown/{{ u.id }}/dismiss">
+        <button>Dismiss</button>
+      </form>
+    </div>
+  </div>
+{% endfor %}
+</div>
+{% endif %}
 
 <h2>Add a channel watch</h2>
 <form class="form card" method="post" action="/watch" id="add-watch">

@@ -1977,6 +1977,36 @@ def _airing_link(conn: sqlite3.Connection, airing: sqlite3.Row | None) -> str | 
     return None
 
 
+def _unknown_stretches(conn: sqlite3.Connection, settings) -> list[dict]:
+    """Stretches nobody could identify that can still be saved, with the frames each probe
+    looked at (the denser "-verify" sheet too: it favours title cards)."""
+    now = time.time()
+    out = []
+    for u in conn.execute(
+        """SELECT u.*, w.stream_name, w.keep_hours FROM watch_unknowns u
+           JOIN stream_watches w ON w.id = u.watch_id
+           WHERE u.status = 'open' ORDER BY u.started_at DESC"""
+    ).fetchall():
+        until = u["started_at"] + u["keep_hours"] * 3600
+        if until <= now:
+            continue
+        sheets = []
+        for p in conn.execute(
+            """SELECT * FROM watch_probes
+               WHERE watch_id = ? AND segment_ts >= ? AND segment_ts < ? ORDER BY segment_ts""",
+            (u["watch_id"], u["started_at"], u["ended_at"]),
+        ):
+            if not p["sheet_path"]:
+                continue
+            path = Path(p["sheet_path"])
+            for f in (path, path.with_name(f"{path.stem}-verify.jpg")):
+                url = _sheet_url(u["watch_id"], str(f))
+                if url:
+                    sheets.append({"url": url, "at": p["segment_ts"], "guess": p["title"]})
+        out.append({**dict(u), "until": until, "sheets": sheets})
+    return out
+
+
 @router.get("/watch", response_class=HTMLResponse)
 def watch_page(request: Request, conn: sqlite3.Connection = Conn):
     from . import openai_auth, recorder
@@ -2042,6 +2072,7 @@ def watch_page(request: Request, conn: sqlite3.Connection = Conn):
         conn,
         "watch.html",
         watches=watches,
+        unknowns=_unknown_stretches(conn, settings),
         airings=airings,
         probes=probes,
         providers=providers,
@@ -2132,6 +2163,51 @@ def watch_delete(wid: int, conn: sqlite3.Connection = Conn):
             "DELETE FROM stream_watches WHERE id = ? RETURNING stream_name", (wid,)
         ).fetchone()
     return back("/watch", f"Removed watch for {r['stream_name']}." if r else "Already gone.")
+
+
+def _open_unknown(conn: sqlite3.Connection, uid: int) -> sqlite3.Row:
+    u = conn.execute(
+        "SELECT * FROM watch_unknowns WHERE id = ? AND status = 'open'", (uid,)
+    ).fetchone()
+    if u is None:
+        raise HTTPException(404, "no such stretch")
+    return u
+
+
+@router.post("/watch/unknown/{uid}/save")
+def watch_unknown_save(
+    request: Request, uid: int, tmdb_id: str = Form(""), conn: sqlite3.Connection = Conn
+):
+    u = _open_unknown(conn, uid)
+    ref = parse_tmdb_ref(tmdb_id)
+    if ref is None:
+        return back("/watch", "Not saved: paste the film's TMDB link or ID.")
+    tmdb = request.app.state.tmdb
+    if tmdb is None:
+        return back("/watch", "Not saved: TMDB_API_KEY is not set.")
+    try:
+        film = tmdb.movie_details(ref)
+    except Exception as e:  # noqa: BLE001
+        return back("/watch", f"Not saved: no TMDB film with ID {ref} ({e.__class__.__name__}).")
+    out = watch.save_unknown(
+        conn,
+        request.app.state.settings,
+        u,
+        tmdb_id=film.tmdb_id,
+        title=film.title or film.original_title,
+        year=film.year,
+    )
+    if out is None:
+        return back("/watch", "No buffered segments left for that stretch.")
+    return back("/watch", f"Saved {out.name} and queued for ingest.")
+
+
+@router.post("/watch/unknown/{uid}/dismiss")
+def watch_unknown_dismiss(uid: int, conn: sqlite3.Connection = Conn):
+    u = _open_unknown(conn, uid)
+    with conn:
+        conn.execute("UPDATE watch_unknowns SET status = 'dismissed' WHERE id = ?", (u["id"],))
+    return back("/watch", "Taken off the list.")
 
 
 @router.post("/watch/airings/{aid}/save")

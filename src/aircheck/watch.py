@@ -91,6 +91,11 @@ IDLE_BACKOFF_S = 10 * 60  # relax slightly during long non-movie stretches
 # identification. Capped so a sequel with the same characters can't merge into it.
 CONTINUITY_MAX_RUN_S = 150 * 60
 CONTINUITY_SHEET_W = 968  # both halves are scaled to this width before stacking
+# A stretch nobody identified is listed on /watch for a look by hand when a whole film
+# could have aired in it (see flag_unknown).
+UNKNOWN_MIN_SEEN_S = 20 * 60  # from its first unidentified probe to its last
+UNKNOWN_MIN_RUN_S = 40 * 60  # between the programmes identified before and after it
+UNKNOWN_MAX_RUN_S = 3 * 3600  # list it by then, while its start is still buffered
 VALID_KINDS = ("movie", "episode", "promo", "blank", "unknown")
 VALID_CONF = ("high", "medium", "low")
 
@@ -1492,6 +1497,129 @@ def finalize_airing(
     return "recorded"
 
 
+def _unidentified(p: sqlite3.Row) -> bool:
+    """Whether a probe (joined with its airing) leaves open what was on. A film reading
+    counts as open too when nothing came of it: its airing was dropped, or was skipped as
+    too short without being a film we don't want."""
+    if p["airing_status"] is not None:
+        return (
+            p["airing_status"] == "skipped"
+            and p["airing_wanted"] != 0
+            and (p["airing_note"] or "").startswith("too short")
+        )
+    return not (p["kind"] == "episode" and p["title"] and p["confidence"] in ("high", "medium"))
+
+
+def flag_unknown(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    watch: sqlite3.Row,
+    *,
+    notify: Callable[[str], bool] | None = None,
+) -> int | None:
+    """List the latest unidentified stretch for a look by hand if a whole film could have
+    aired in it. Called after every probe; a stretch is listed once, when the programme
+    after it is identified. Returns the new watch_unknowns id."""
+    wid = watch["id"]
+    flagged = conn.execute(
+        "SELECT MAX(ended_at) FROM watch_unknowns WHERE watch_id = ?", (wid,)
+    ).fetchone()[0]
+    newest = conn.execute(
+        "SELECT MAX(segment_ts) FROM watch_probes WHERE watch_id = ?", (wid,)
+    ).fetchone()[0]
+    if newest is None:
+        return None
+    probes = conn.execute(
+        """SELECT p.*, a.status AS airing_status, a.wanted AS airing_wanted,
+                  a.note AS airing_note, a.probes AS airing_probes
+           FROM watch_probes p LEFT JOIN watch_airings a ON a.id = p.airing_id
+           WHERE p.watch_id = ? AND p.segment_ts >= ?
+           ORDER BY p.segment_ts DESC, p.id DESC""",
+        (wid, max(flagged or 0, newest - 2 * UNKNOWN_MAX_RUN_S)),
+    ).fetchall()
+    if probes[:1] and probes[0]["airing_status"] == "watching" and probes[0]["airing_probes"] < 2:
+        return None  # one reading: it may still be dropped, and belong to the stretch
+    i = 0
+    while i < len(probes) and not _unidentified(probes[i]):
+        i += 1
+    j = i
+    while j < len(probes) and _unidentified(probes[j]):
+        j += 1
+    run = probes[i:j]
+    while run and run[0]["kind"] in ("promo", "blank"):
+        run.pop(0)
+    while run and run[-1]["kind"] in ("promo", "blank"):
+        run.pop()
+    if len(run) < 2:
+        return None
+    # A probe covers its first segment and the one after it.
+    first, last = run[-1]["segment_ts"], run[0]["segment_ts"] + 2 * recorder.SEGMENT_S
+    if i == 0 and last - first < UNKNOWN_MAX_RUN_S:
+        return None  # still going
+    start, end = first, last
+    if j < len(probes):
+        start = max(probes[j]["segment_ts"] + 2 * recorder.SEGMENT_S, first - WIDEN_S)
+        start = min(start, first)
+    if i > 0:
+        end = max(last, min(probes[i - 1]["segment_ts"], last + WIDEN_S))
+    if last - first < UNKNOWN_MIN_SEEN_S or end - start < UNKNOWN_MIN_RUN_S:
+        return None
+    with conn:
+        uid = conn.execute(
+            "INSERT INTO watch_unknowns (watch_id, started_at, ended_at) VALUES (?, ?, ?)",
+            (wid, start, end),
+        ).lastrowid
+    log.info("watch %s: %d min unidentified, listed", watch["stream_name"], (end - start) // 60)
+    t0, t1 = (time.strftime("%H:%M", time.localtime(t)) for t in (start, end))
+    until = time.strftime("%H:%M", time.localtime(start + watch["keep_hours"] * 3600))
+    lines = [
+        f"Watch: couldn't identify what was on {watch['stream_name']}",
+        f"{t0} to {t1} ({(end - start) // 60} min). It can be saved until {until}.",
+    ]
+    base = (settings.public_url or "").rstrip("/")
+    if base:
+        lines.append(f"{base}/watch#unknown")
+    _send_telegram(settings, "\n".join(lines), notify)
+    return int(uid)
+
+
+def save_unknown(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    unknown: sqlite3.Row,
+    *,
+    tmdb_id: int,
+    title: str,
+    year: int | None,
+) -> Path | None:
+    """Export a listed stretch as the film it turned out to be. None (and still listed)
+    when its segments are no longer buffered."""
+    watch = conn.execute(
+        "SELECT * FROM stream_watches WHERE id = ?", (unknown["watch_id"],)
+    ).fetchone()
+    start, end = unknown["started_at"], unknown["ended_at"]
+    with conn:
+        # 'skipped', so the live loop leaves it alone until the export marks it recorded.
+        aid = conn.execute(
+            """INSERT INTO watch_airings
+                   (watch_id, status, tmdb_id, detected_title, detected_year, kind,
+                    confidence, started_at, ended_at, last_seen_at, wanted, wanted_reason)
+               VALUES (?, 'skipped', ?, ?, ?, 'movie', 'high', ?, ?, ?, 1, 'named by hand')""",
+            (watch["id"], tmdb_id, title, year, start, end, end),
+        ).lastrowid
+    airing = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (aid,)).fetchone()
+    out = export_airing(conn, settings, watch, airing)
+    with conn:
+        if out is None:
+            conn.execute("DELETE FROM watch_airings WHERE id = ?", (aid,))
+        else:
+            conn.execute(
+                "UPDATE watch_unknowns SET status = 'saved', airing_id = ? WHERE id = ?",
+                (aid, unknown["id"]),
+            )
+    return out
+
+
 def request_save(conn: sqlite3.Connection, watch: sqlite3.Row, airing: sqlite3.Row) -> bool:
     """Save was pressed on `airing`. True when it is still on air: it is marked and
     finalize_airing exports it once it ends. False when it is over: export it now."""
@@ -2318,6 +2446,7 @@ class Watcher(threading.Thread):
                 watch_started_at=watch_started_at,
                 seg_dir=seg_dir,
             )
+            flag_unknown(conn, self.s, watch)
             log.info(
                 "watch %s: probe -> %s %r (%s, %s)",
                 watch["stream_name"],
