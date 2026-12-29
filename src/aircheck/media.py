@@ -155,6 +155,46 @@ def longest_silence(path: Path, min_s: float) -> float:
     )
 
 
+CHOPPY_MIN_HOLE_S = 0.1  # a silence this long between two scraps of sound counts
+CHOPPY_PER_S = 1.0  # at least this many holes a second...
+CHOPPY_SILENT = 0.4  # ... taking up this share of the time...
+CHOPPY_STEADY = 0.8  # ... with this share of them evenly spaced
+CHOPPY_BAD = 0.2  # a recording broken up for this share of its length is no use
+_SILENCE_AT_RE = re.compile(r"silence_end:\s*(-?[\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)")
+
+
+def choppy_minutes(path: Path) -> tuple[list[int], float]:
+    """The minutes in which the feed breaks up, and the file's length in minutes.
+
+    A provider's encoder can fall behind and send one frame in nine with a scrap of
+    sound, in a steady beat, for hours. The file is flawless to a decoder (the frames in
+    between are repeats, the sound between is digital silence), but nothing in it can be
+    watched or heard. Speech and music never fall silent several times a second, evenly,
+    for a minute, so the sound alone settles it and the picture needn't be decoded."""
+    r = subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-i", str(path), "-map", "0:a:0", "-vn",
+         "-af", f"silencedetect=n=-60dB:d={CHOPPY_MIN_HOLE_S}", "-f", "null", "-"],
+        capture_output=True, text=True, errors="replace",
+    )  # fmt: skip
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", r.stderr)
+    length = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
+    holes: dict[int, list[tuple[float, float]]] = {}
+    for end, dur in _SILENCE_AT_RE.findall(r.stderr):
+        holes.setdefault(max(0, int(float(end) // 60)), []).append((float(end), float(dur)))
+    out = []
+    for minute, hs in sorted(holes.items()):
+        span = min(60.0, length - 60 * minute)
+        if span < 10 or len(hs) < CHOPPY_PER_S * span:
+            continue
+        if sum(d for _, d in hs) < CHOPPY_SILENT * span:
+            continue
+        beats = [b[0] - a[0] for a, b in zip(hs, hs[1:], strict=False)]
+        beat = sorted(beats)[len(beats) // 2]
+        if sum(abs(b - beat) <= 0.15 * beat for b in beats) >= CHOPPY_STEADY * len(beats):
+            out.append(minute)
+    return out, length / 60
+
+
 def health_check(
     path: Path,
     p: Probe,
@@ -188,6 +228,13 @@ def health_check(
         silence = longest_silence(path, gap_s)
         if silence >= gap_s:
             reasons.append(f"silent for {silence:.0f}s")
+        choppy, minutes = choppy_minutes(path)
+        if choppy:
+            reasons.append(
+                f"the picture and sound break up for {len(choppy)} of {minutes:.0f} min"
+                f" (from {choppy[0] // 60}:{choppy[0] % 60:02d}:00)"
+            )
+            bad = len(choppy) >= CHOPPY_BAD * minutes
 
     status: Health = "bad" if bad else ("suspect" if reasons else "ok")
     return HealthResult(status, reasons, round(black, 1), round(silence, 1))

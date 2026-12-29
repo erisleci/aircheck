@@ -1337,3 +1337,96 @@ def test_repeating_job_cannot_be_cancelled(settings):
         got = dict(conn.execute("SELECT id, status FROM jobs").fetchall())
         assert got[jid] == "queued" and got[once] == "cancelled"
         conn.close()
+
+
+# ---- a feed that breaks up ----------------------------------------------------------------
+
+
+def sound(path, expr, seconds=62):
+    import subprocess
+
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "color=c=gray:s=64x36:r=25",
+         "-f", "lavfi", "-i", f"aevalsrc='{expr}':s=48000", "-t", str(seconds),
+         "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-f", "mpegts", str(path)],
+        check=True,
+    )  # fmt: skip
+    return path
+
+
+TONE = "0.3*sin(2*PI*440*t)"
+
+
+def test_choppy_minutes_hears_a_feed_that_breaks_up(tmp_path):
+    from aircheck import media
+
+    # a scrap of sound every nine frames, from the second minute on
+    late = sound(tmp_path / "late.ts", f"{TONE}*if(lt(t,60),1,lt(mod(t,0.36),0.05))", 180)
+    minutes, length = media.choppy_minutes(late)
+    assert minutes == [1, 2] and length == pytest.approx(3, abs=0.05)
+    health = media.health_check(late, media.probe(late))
+    assert health.status == "bad" and "break up for 2 of 3 min (from 0:01:00)" in health.reasons[0]
+    # steady sound, silence, and uneven speech-like pauses are all fine
+    for name, expr in [
+        ("tone", TONE),
+        ("silent", "0"),
+        ("words", f"{TONE}*gt(sin(5*t)+sin(8.3*t)+sin(12.7*t),0)"),
+    ]:
+        assert media.choppy_minutes(sound(tmp_path / f"{name}.ts", expr))[0] == [], name
+
+
+def test_capture_leaves_a_feed_that_breaks_up(settings, monkeypatch):
+    from aircheck import recorder, streams
+
+    broken = {"http://p/1.ts"}
+    playing = []
+
+    class Proc:
+        def __init__(self, cmd, **kw):
+            playing.append(cmd[cmd.index("-i") + 1])
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(recorder, "subprocess", fake_subprocess(Proc))
+    monkeypatch.setattr(streams, "resolve", lambda url, client=None: url)
+    monkeypatch.setattr(recorder, "blank", lambda p, seconds=8: False)
+    monkeypatch.setattr(
+        recorder.media, "choppy_minutes", lambda p: ([0], 1) if p.read_text() in broken else ([], 1)
+    )
+    streams = [
+        {"id": i, "source_id": 1, "name": n, "provider": "p", "stream_url": f"http://p/{i}.ts"}
+        for i, n in ((1, "AL: CUFO"), (2, "GOLD: CUFO"))
+    ]
+    cap = recorder.Capture(settings, "cufo", lambda: streams, lambda sid, me: True)
+
+    def run(start, minutes):
+        for m in range(minutes):
+            now = start + 60 * m
+            cap.poll(now)
+            if cap.proc is not None:
+                (cap.dir / f"{now}.ts").write_text(playing[-1])
+        return start + 60 * minutes
+
+    t = run(T0, 3)
+    assert playing == ["http://p/1.ts"]  # one broken minute may pass
+    t = run(t, 3)
+    assert playing == ["http://p/1.ts", "http://p/2.ts"]
+    t = run(t, 20)
+    assert len(playing) == 2 and cap.error == ""  # the other feed is fine: stay
+    broken.add("http://p/2.ts")
+    t = run(t, 5)
+    assert playing[2:] == ["http://p/1.ts"]  # tried long ago, so worth another go
+    t = run(t, 7)
+    assert len(playing) <= 4 and cap.proc is not None  # both broken: no hopping every minute
+    assert recorder.CHOPPY in cap.error
+    n = len(playing)
+    run(t, 12)
+    assert n < len(playing) <= n + 3
