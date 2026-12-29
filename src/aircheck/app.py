@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from . import __version__, db, jellyfin, jobs, services, storage, web
+from . import __version__, db, jellyfin, jobs, services, storage, web, window
 from .config import Settings
 from .inbox import InboxWatcher
 from .jobs import Worker
@@ -65,6 +65,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Overnight auto-publish checks periodically and queues one movie copy at a time.
             if not jobs.pending(conn, "publish_auto", "repeat", True):
                 jobs.enqueue(conn, "publish_auto", {"repeat": True}, delay_s=60)
+
+            def held(type_: str) -> bool:
+                return window.held(settings, type_)
+
             app.state.recorder = Recorder(settings, connect)
             app.state.watcher = Watcher(settings, connect)
             threads = [
@@ -74,16 +78,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         settings, exclude=("publish", "publish_auto", "publish_upload")
                     ),
                     name="aircheck-worker",
+                    held=held,
                 ),
                 Worker(
                     connect,
                     services.job_handlers(settings, only=("publish", "publish_auto")),
                     name="aircheck-publish-encode",
+                    held=held,
                 ),
                 Worker(
                     connect,
                     services.job_handlers(settings, only=("publish_upload",)),
                     name="aircheck-publish-upload",
+                    held=held,
                 ),
                 InboxWatcher(settings, connect),
                 app.state.recorder,

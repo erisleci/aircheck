@@ -8,6 +8,9 @@ the usual hours.
 Pausing (the Downloads page's button) holds every download, inside the window or
 queued "now", until resumed; it also stops the one running at its next progress
 report, keeping its .part for the resume.
+
+Quiet hours (QUIET_START/END) hold every job but the few light ones, whether queued
+"now" or not, so the fans stay down. Recording isn't a job, so it goes on.
 """
 
 from __future__ import annotations
@@ -20,6 +23,29 @@ from .config import Settings
 
 UNTIL_KEY = "download_window_until"
 PAUSED_KEY = "downloads_paused"
+# Jobs that may run in quiet hours; a new job type is held unless listed here.
+LIGHT_JOBS = frozenset({"cleanup", "nfo", "publish_auto", "relabel", "rename"})
+
+
+def quiet_until(settings: Settings, now: datetime | None = None) -> int | None:
+    """The Unix time the quiet hours end, or None outside them."""
+    start, end = settings.quiet_start, settings.quiet_end
+    if start == end:
+        return None
+    tz = ZoneInfo(settings.tz)
+    now = now.astimezone(tz) if now else datetime.now(tz)
+    t = now.time()
+    if not (start <= t < end if start < end else t >= start or t < end):
+        return None
+    ends = now.replace(hour=end.hour, minute=end.minute, second=0, microsecond=0)
+    if ends <= now:  # they run past midnight
+        ends += timedelta(days=1)
+    return int(ends.timestamp())
+
+
+def held(settings: Settings, type_: str) -> bool:
+    """Must a job of this type wait for the quiet hours to end?"""
+    return type_ not in LIGHT_JOBS and quiet_until(settings) is not None
 
 
 def extended_until(conn: sqlite3.Connection) -> int | None:

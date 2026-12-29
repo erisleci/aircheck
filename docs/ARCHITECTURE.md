@@ -134,6 +134,10 @@ Each copy page also has a manual "Delete this copy" action behind a confirmation
 
 `langcheck.py` verifies spoken language when `--check-lang` or the sidecar flag is set. `faster-whisper` runs the `small` model in int8 on CPU across up to 5 clips of 30 seconds spread through the file. It skips damaged audio packets, verifies each seek landed, discards clips with under 10 seconds of speech, and weights language probabilities by speech duration so untranslated songs cannot outvote dialogue. Confirmed other-language files are discarded so the title stays wanted; uncertain results are filed as `suspect` for manual review.
 
+### Quiet hours
+
+`QUIET_START` and `QUIET_END` (local time, off by default) set hours in which only recording and watching go on, for a server that stands where people sleep. The workers leave every job in the queue except the light ones in `window.LIGHT_JOBS`, including jobs queued "now". A download, encode, upload or long voice pass that is already running stops at its next progress report and resumes afterwards.
+
 ## Backups and recovery
 
 Nightly encrypted `restic` snapshots back up `/srv/media/movies`, `/srv/media/unsorted`, `/srv/media/shows`, an online SQLite `.backup` of `catalog.db`, and Jellyfin config. Retention keeps 7 daily, 4 weekly, and 12 monthly snapshots. A monthly automated job restores one random film and the database into a temporary directory, verifies them, and sends a Telegram status report.

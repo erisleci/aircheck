@@ -49,6 +49,11 @@ def job_handlers(
     def make(conn: sqlite3.Connection):
         ing = ingester(settings, conn)
 
+        def stop_if_quiet() -> None:
+            """For long jobs that were already running when the quiet hours began."""
+            if until := window.quiet_until(settings):
+                raise jobs.Defer(until, "quiet hours")
+
         def _maybe_queue_voice(copy_id: int) -> None:
             if not settings.voice_enabled:
                 return
@@ -69,8 +74,10 @@ def job_handlers(
             if row and not jobs.pending(conn, "voice_analyze", "copy_id", copy_id):
                 jobs.enqueue(conn, "voice_analyze", {"copy_id": copy_id})
 
-        def _voice_progress(job_id: int | None, default_stage: str):
+        def _voice_progress(job_id: int | None, default_stage: str, stoppable: bool = False):
             def report(*args) -> None:
+                if stoppable:
+                    stop_if_quiet()
                 if len(args) == 2:
                     stage, done, total = default_stage, args[0], args[1]
                 elif len(args) >= 3:
@@ -161,6 +168,7 @@ def job_handlers(
             first: list[int] = []  # bytes already on disk from an earlier attempt
 
             def report(done: int, total: int | None, rate: float) -> None:
+                stop_if_quiet()
                 if window.paused(conn):  # stop here; the .part is kept for the resume
                     raise jobs.Defer(int(time.time()) + 86400, "downloads paused")
                 if not first:
@@ -276,7 +284,7 @@ def job_handlers(
                 conn,
                 detector(settings).probs,
                 budget_s=600,
-                progress=_voice_progress(job_id, "checking languages"),
+                progress=_voice_progress(job_id, "checking languages", stoppable=True),
             )
             jobs.set_progress(conn, job_id, {"stage": "done", **res})
             if res["remaining"]:
@@ -319,7 +327,7 @@ def job_handlers(
                 settings.models_dir,
                 limit=payload.get("limit"),
                 detect=detector(settings).probs,
-                progress=_voice_progress(job_id, "analyzing films"),
+                progress=_voice_progress(job_id, "analyzing films", stoppable=True),
             )
             jobs.set_progress(conn, job_id, {"stage": "done", **res})
             if res.get("analyzed", 0) > 0:
@@ -394,6 +402,7 @@ def job_handlers(
                     return
 
             def check_paused() -> None:
+                stop_if_quiet()
                 if pub.is_paused(conn):
                     raise jobs.Defer(int(time.time()) + 86400, "publishing paused")
 
@@ -457,6 +466,7 @@ def job_handlers(
                 return
 
             def check_paused() -> None:
+                stop_if_quiet()
                 if pub.is_paused(conn):
                     raise jobs.Defer(int(time.time()) + 86400, "publishing paused")
 

@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import time
 from functools import cached_property
 from pathlib import Path
 
@@ -91,6 +92,12 @@ class Settings(BaseSettings):
     autotrim: bool = True
     # Diarize and identify voice actors on healthy movie copies once models are present.
     voice_enabled: bool = True
+
+    # Quiet hours (local time, HH:MM): recordings go on, but jobs that work the CPU or the
+    # disks wait until they end (window.py). Off while start and end are the
+    # same, as they are here.
+    quiet_start: time = time(0)
+    quiet_end: time = time(0)
 
     whisper_model: str = "small"
     inbox_poll_s: int = 15
