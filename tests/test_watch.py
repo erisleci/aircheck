@@ -1350,6 +1350,34 @@ def test_save_on_air_waits_for_the_end_and_keeps_the_whole_film(tmp_path: Path):
     conn.close()
 
 
+def test_saved_film_reports_what_the_stream_lost(tmp_path: Path, monkeypatch):
+    s, conn, row, probe, air, spans, tid = _saving(tmp_path)
+    seg_dir = watch.watch_segments_dir(s, row()["id"])
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    start = air["started_at"]
+    # five minutes missing half an hour in, and one segment that broke off 20 s early
+    for ts in range(start - 300, start + 3600, 60):
+        if not start + 1800 <= ts < start + 2100:
+            (seg_dir / f"{ts}.ts").write_bytes(b"x")
+    short = seg_dir / f"{start + 600}.ts"
+    monkeypatch.setattr(watch.recorder, "segment_length", lambda p: 40.0 if p == short else 60.0)
+    monkeypatch.setattr(watch.recorder, "drop_stand_ins", lambda segs: (segs, 0))
+    monkeypatch.setattr(watch.recorder, "join_segments", lambda parts, out: 0)
+    with conn:
+        conn.execute(
+            "UPDATE watch_airings SET ended_at = ?, last_seen_at = ? WHERE id = ?",
+            (start + 3600, start + 3600, air["id"]),
+        )
+    a = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (air["id"],)).fetchone()
+    out = watch.export_airing(conn, s, row(), a, notify=lambda text: True)
+    side = json.loads(watch.sidecar_path(out).read_text())
+    assert len(side["recording_gaps"]) == 1  # the short one is no reason to distrust the copy
+    assert "lost 5 min" in side["recording_gaps"][0]
+    note = conn.execute("SELECT note FROM watch_airings WHERE id = ?", (air["id"],)).fetchone()[0]
+    assert "2 gaps (320 s lost)" in note
+    conn.close()
+
+
 def test_cancelled_save_is_skipped_again(tmp_path: Path):
     s, conn, row, probe, air, spans, tid = _saving(tmp_path)
     watch.request_save(conn, row(), air)
