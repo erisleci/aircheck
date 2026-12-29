@@ -476,3 +476,30 @@ def test_a_repeat_is_named_only_after_the_recordings_it_mostly_matches(ing, sett
             )
     what, found = ing._repeat(show, new)
     assert [e["id"] for e in found] == [eps[1]["id"]], (what, [e["episode"] for e in found])
+
+
+def test_show_with_a_missing_file_is_not_complete(conn, settings, tmp_path):
+    tmdb = FakeTmdb()
+    setup_guide(conn, settings, tmdb)
+    sid = series.follow(conn, tmdb, title="Inspektori Gaxhet", now=T0)
+    eps = [e["id"] for e in series.episodes(conn, sid) if e["season"] > 0]
+    files = [tmp_path / f"{i}.mkv" for i in eps]
+    with conn:
+        for eid, f in zip(eps, files, strict=True):
+            f.touch()
+            cid = conn.execute(
+                """INSERT INTO copies (title_id, path, source_kind, health)
+                   VALUES (?, ?, 'iptv', 'ok')""",
+                (eid, str(f)),
+            ).lastrowid
+            conn.execute("INSERT INTO copy_episodes (copy_id, title_id) VALUES (?, ?)", (cid, eid))
+    files[0].unlink()  # a disk that dropped out, or a file removed by hand
+    assert series.progress(conn, sid) == (3, 3)
+    assert series.finish_complete(conn, settings, send=lambda text: True) == []
+    files[0].touch()
+    with conn:  # the episode list was never read to the end
+        conn.execute("UPDATE series_follow SET synced_at = NULL")
+    assert series.finish_complete(conn, settings, send=lambda text: True) == []
+    with conn:
+        conn.execute("UPDATE series_follow SET synced_at = ?", (T0,))
+    assert series.finish_complete(conn, settings, send=lambda text: True) == ["Inspektori Gaxhet"]

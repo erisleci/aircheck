@@ -75,6 +75,7 @@ class MatchResult:
     method: Method | None = None
     confidence: float = 0.0
     candidates: list[Candidate] = field(default_factory=list)
+    incomplete: bool = False  # TMDB didn't answer every question: ask again later
 
 
 def _year_ok(query_year: int | None, cand_year: int | None) -> bool:
@@ -98,10 +99,13 @@ def _best_score(query_norms: list[str], cand_titles: list[str]) -> float:
     return best
 
 
-def search(tmdb: Tmdb, text: str, lang: str, year: int | None = None) -> list[TmdbMovie]:
+def search(
+    tmdb: Tmdb, text: str, lang: str, year: int | None = None, errors: list[str] | None = None
+) -> list[TmdbMovie]:
     """TMDB search, the source's year first. TMDB's ranking buries some titles without
     it ("wall-e" doesn't find WALL·E in the top 20; with 2008 it is second). The search
-    without the year follows, since sites sometimes list the year off by one."""
+    without the year follows, since sites sometimes list the year off by one. A search
+    that failed is added to `errors`: no answer isn't the same as no such film."""
     out: dict[int, TmdbMovie] = {}
     for y in ([year] if year else []) + [None]:
         try:
@@ -109,6 +113,8 @@ def search(tmdb: Tmdb, text: str, lang: str, year: int | None = None) -> list[Tm
                 out.setdefault(m.tmdb_id, m)
         except Exception as e:  # noqa: BLE001
             log.warning("tmdb search %r (year %s) failed: %s", text, y, e)
+            if errors is not None:
+                errors.append(str(e))
     return list(out.values())
 
 
@@ -134,6 +140,7 @@ class Matcher:
             return MatchResult(status="review")
 
         pool: dict[int, TmdbMovie] = {}
+        errors: list[str] = []
 
         # 2 and 3. TMDB searches, exact normalized title match required.
         searches: list[tuple[Method, str | None, str]] = [
@@ -144,7 +151,7 @@ class Matcher:
         for method, text, lang in searches:
             if not text:
                 continue
-            results = self._search(text, lang, q.year)
+            results = self._search(text, lang, q.year, errors)
             for m in results:
                 pool.setdefault(m.tmdb_id, m)
             hits = [
@@ -166,6 +173,7 @@ class Matcher:
                     pool[m.tmdb_id] = m
                 except Exception as e:  # noqa: BLE001
                     log.warning("tmdb details %s failed: %s", m.tmdb_id, e)
+                    errors.append(str(e))
             detailed.append((m, _best_score(norms, m.all_titles)))
 
         hits = [(m, s) for m, s in detailed if s >= FUZZY_THRESHOLD and _year_ok(q.year, m.year)]
@@ -188,7 +196,11 @@ class Matcher:
             key=lambda c: (_year_ok(q.year, c.year), c.score),
             reverse=True,
         )
-        return MatchResult(status="review" if candidates else "none", candidates=candidates)
+        return MatchResult(
+            status="review" if candidates else "none",
+            candidates=candidates,
+            incomplete=bool(errors),
+        )
 
     def from_tmdb(self, tmdb_id: int, q: Query | None = None) -> int:
         """The source already knows the TMDB ID (e.g. a sidecar): no search needed."""
@@ -229,17 +241,20 @@ class Matcher:
 
     # ---- internals --------------------------------------------------------
 
-    def _search(self, text: str, lang: str, year: int | None = None) -> list[TmdbMovie]:
+    def _search(
+        self, text: str, lang: str, year: int | None = None, errors: list[str] | None = None
+    ) -> list[TmdbMovie]:
         assert self.tmdb is not None
         # Search with the cleaned title: site noise and years confuse TMDB.
         cleaned = normalize(text) or text
-        found = search(self.tmdb, cleaned, lang, year)
+        found = search(self.tmdb, cleaned, lang, year, errors)
         if "&" in text:
             # normalize() spells "&" as "and", and TMDB's search doesn't take one for the
             # other: "barbie and her sisters" finds nothing, "Barbie & Her Sisters" does.
             raw = re.sub(r"\s*\((?:19|20)\d{2}\)\s*$", "", text).strip()
             seen = {m.tmdb_id for m in found}
-            found += [m for m in search(self.tmdb, raw, lang, year) if m.tmdb_id not in seen]
+            more = search(self.tmdb, raw, lang, year, errors)
+            found += [m for m in more if m.tmdb_id not in seen]
         return found
 
     def _alias_lookup(self, norms: list[str], year: int | None) -> int | None:

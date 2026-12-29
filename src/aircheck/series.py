@@ -335,7 +335,16 @@ def finish_complete(conn: sqlite3.Connection, settings, send=None) -> list[str]:
     done = []
     for r in followed(conn):
         have, total = progress(conn, r["id"])
-        if total and have >= total:
+        # Unfollowing cancels its recordings, so be sure: the episode list was read to the
+        # end, and every file is really there (not on a disk that dropped out).
+        if total and have >= total and r["synced_at"] and all(
+            owned(conn, e["id"])
+            for e in conn.execute(
+                """SELECT id FROM titles WHERE kind = 'episode' AND parent_id = ?
+                   AND season > 0""",
+                (r["id"],),
+            ).fetchall()
+        ):  # fmt: skip
             unfollow(conn, r["id"])
             done.append(r["title_sq"] or r["title_en"])
     if done:

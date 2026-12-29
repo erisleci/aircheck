@@ -107,3 +107,15 @@ def test_ingest_jobs_run_before_downloads(conn):
     while jobs.run_one(conn, handlers):
         pass
     assert order == ["ingest", "fetch", "fetch", "fetch"]
+
+
+def test_a_final_error_is_not_tried_again(conn):
+    class Hopeless(Exception):
+        final = True
+
+    def handler(payload):
+        raise Hopeless("the same every time")
+
+    jid = jobs.enqueue(conn, "x", {})
+    assert jobs.run_one(conn, {"x": handler})
+    assert conn.execute("SELECT status FROM jobs WHERE id = ?", (jid,)).fetchone()[0] == "failed"

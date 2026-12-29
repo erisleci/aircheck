@@ -40,6 +40,20 @@ def ingester(settings: Settings, conn: sqlite3.Connection) -> Ingester:
     )
 
 
+def _guide_alert(settings: Settings, missed: list[str], total: int) -> None:
+    from . import telegram
+
+    what = "any channel" if len(missed) == total else ", ".join(missed)
+    try:
+        telegram.send(
+            settings,
+            f"The TV guide could not be read for {what}, twice in a row. Films already in the"
+            " guide are still recorded; it is tried again by itself.",
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("guide: Telegram note failed: %s", e)
+
+
 def job_handlers(
     settings: Settings,
     *,
@@ -112,10 +126,15 @@ def job_handlers(
             from . import epg as guide
             from . import streams
 
+            fails = int(payload.get("fails") or 0)
             try:
                 if payload.get("streams", True):
                     streams.sync_streams(conn)
-                guide.refresh(conn, settings, ing.matcher)
+                got = guide.refresh(conn, settings, ing.matcher)
+                missed = [ch for ch, n in got.items() if n < 0]
+                fails = fails + 1 if missed else 0
+                if fails == 2:  # once per outage, and not for a single hiccup
+                    _guide_alert(settings, missed, len(got))
                 try:
                     from . import shows
 
@@ -130,9 +149,12 @@ def job_handlers(
                     log.exception("kinds: notifying failed")
             finally:
                 if payload.get("repeat", True) and not jobs.pending(conn, "epg", "repeat", True):
-                    jobs.enqueue(
-                        conn, "epg", {"repeat": True}, delay_s=settings.epg_refresh_h * 3600
-                    )
+                    # After a failure: in 30 min, then 1 h, 2 h, up to the usual interval.
+                    delay = settings.epg_refresh_h * 3600
+                    if fails:
+                        delay = min(delay, 1800 * 2 ** min(fails - 1, 10))
+                    again = {"repeat": True, **({"fails": fails} if fails else {})}
+                    jobs.enqueue(conn, "epg", again, delay_s=delay)
 
         def cleanup(payload: dict) -> None:
             """Twice a day: remove test clips older than RECORD_TEST_KEEP_H, and test
