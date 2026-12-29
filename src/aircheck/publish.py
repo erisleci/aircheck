@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -42,8 +42,13 @@ Action = Literal["remux", "audio_transcode", "reencode", "skip"]
 INTERLACED_FIELD_ORDERS = frozenset({"tt", "bb", "tb", "bt"})
 AUDIO_BITRATE_K = 128
 AUDIO_BITRATE_BPS = AUDIO_BITRATE_K * 1000
-STRATEGY_C_REMUX_MAX_BPS = 2_000_000
-STRATEGY_C_AUDIO_COPY_VIDEO_MAX_BPS = 1_900_000
+# A film a browser can play is uploaded as it is up to this bitrate (chosen 2026-12-29: at
+# 2 Mbps most films were re-encoded, a third of them to something larger than the source).
+STRATEGY_C_REMUX_MAX_BPS = 3_000_000
+STRATEGY_C_AUDIO_COPY_VIDEO_MAX_BPS = 2_900_000
+# A re-encode made only to save space must come out smaller than this share of the source.
+REENCODE_KEEP_RATIO = 0.9
+MAX_STREAM_GAP_S = 120  # sound and picture ending further apart than this: one broke off
 STRATEGY_TARGETS_K: dict[Strategy, tuple[int, int, int]] = {
     "c": (1600, 1200, 800),
     "e": (1500, 1000, 700),
@@ -71,6 +76,13 @@ class PublishError(RuntimeError):
     """Raised when media processing, verification, or publishing fails."""
 
 
+class OutputRejected(PublishError):
+    """The encoded file failed its checks. The same source gives the same result, so the
+    job isn't tried again by itself (jobs.run_one)."""
+
+    final = True
+
+
 class R2Error(PublishError):
     """Raised on S3/R2 HTTP or protocol errors."""
 
@@ -86,6 +98,7 @@ class AudioStreamInfo:
     language: str | None
     channels: int | None
     bit_rate: int | None
+    duration_s: float = 0.0  # 0: the container doesn't say
 
 
 @dataclass(frozen=True)
@@ -101,6 +114,16 @@ class MediaInfo:
     size_bytes: int
     format_name: str | None
     audio: list[AudioStreamInfo] = field(default_factory=list)
+    video_duration_s: float = 0.0  # 0: the container doesn't say
+
+    @property
+    def plays_as_is(self) -> bool:
+        """Whether browsers play this picture without re-encoding it."""
+        return (
+            (self.video_codec or "").lower() == "h264"
+            and (self.pix_fmt or "").lower() == "yuv420p"
+            and (self.field_order or "").lower() not in INTERLACED_FIELD_ORDERS
+        )
 
 
 @dataclass(frozen=True)
@@ -194,6 +217,7 @@ def probe_media(path: Path) -> MediaInfo:
                 language=tags.get("language") or tags.get("LANGUAGE"),
                 channels=_opt_int(s.get("channels")),
                 bit_rate=_opt_int(s.get("bit_rate")),
+                duration_s=_opt_float(s.get("duration")),
             )
         )
 
@@ -218,6 +242,7 @@ def probe_media(path: Path) -> MediaInfo:
         size_bytes=size_bytes,
         format_name=fmt.get("format_name"),
         audio=audio,
+        video_duration_s=_opt_float(video.get("duration")) if video else 0.0,
     )
 
 
@@ -316,11 +341,7 @@ def plan_copy(
     selected_aac = (selected_audio.codec or "").lower() == "aac"
 
     is_interlaced = (media.field_order or "").lower() in INTERLACED_FIELD_ORDERS
-    is_h264_8bit_progressive = (
-        media.video_codec.lower() == "h264"
-        and (media.pix_fmt or "").lower() == "yuv420p"
-        and not is_interlaced
-    )
+    is_h264_8bit_progressive = media.plays_as_is
 
     target_k, maxrate_k, bufsize_k = _target_bitrate_k(media.height, strat)
     est_video_bps = _estimate_video_bitrate(media)
@@ -426,8 +447,10 @@ def build_ffmpeg_cmd(
     dst: Path,
     *,
     use_vaapi: bool = False,
+    hw_decode: bool = False,
 ) -> list[str]:
-    """Build the ffmpeg command line for executing a CopyPlan."""
+    """Build the ffmpeg command line for executing a CopyPlan. With `hw_decode` (and
+    `use_vaapi`) the GPU decodes too, and the frames never pass through the CPU."""
     if plan.action == "skip":
         raise ValueError(f"cannot build ffmpeg command for skipped copy #{plan.copy_id}")
 
@@ -442,6 +465,8 @@ def build_ffmpeg_cmd(
     ]
     if use_vaapi and plan.action == "reencode":
         cmd.extend(["-vaapi_device", VAAPI_DEVICE])
+        if hw_decode:
+            cmd.extend(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"])
     cmd.extend(
         [
             "-protocol_whitelist",
@@ -478,12 +503,16 @@ def build_ffmpeg_cmd(
         )
         return cmd
 
+    filters = []
+    if plan.deinterlace:
+        filters.append("bwdif=mode=0:parity=-1:deint=1")
+    if plan.media and (plan.media.pix_fmt or "").lower().startswith("yuvj"):
+        # Full-range colours (camera footage): browsers expect the TV range.
+        filters.append("scale=in_range=pc:out_range=tv")
+
     if use_vaapi:
-        vf = (
-            "bwdif=mode=0:parity=-1:deint=1,format=nv12,hwupload"
-            if plan.deinterlace
-            else "format=nv12,hwupload"
-        )
+        # Frames already on the GPU stay there; ones ffmpeg had to decode itself go up.
+        vf = ",".join([*filters, "format=nv12|vaapi" if hw_decode else "format=nv12", "hwupload"])
         # Debian's free intel-media-va-driver supports CQP rate control (and CQP is
         # ideal for animation: ~1.5-1.7 Mbps at 1080p for qp=26, ~27 for Strategy E).
         is_1080p = bool(plan.media and plan.media.height >= 1000)
@@ -513,8 +542,8 @@ def build_ffmpeg_cmd(
         )
         return cmd
 
-    if plan.deinterlace:
-        cmd.extend(["-vf", "bwdif=mode=0:parity=-1:deint=1"])
+    if filters:
+        cmd.extend(["-vf", ",".join(filters)])
     cmd.extend(
         [
             "-c:v",
@@ -637,6 +666,15 @@ def verify_output(
             errors.append(
                 f"duration mismatch: output={media.duration_s:.1f}s vs "
                 f"source={source_duration_s:.1f}s (diff={diff:.1f}s > {tol:.1f}s)"
+            )
+
+    # The container is as long as its longest stream: a picture that stops early hides there.
+    sound = media.audio[0].duration_s if media.audio else 0.0
+    if media.video_duration_s > 0 and sound > 0:
+        apart = abs(media.video_duration_s - sound)
+        if apart > MAX_STREAM_GAP_S:
+            errors.append(
+                f"the picture lasts {media.video_duration_s:.0f}s and the sound {sound:.0f}s"
             )
 
     faststart = check_mp4_faststart(output_path)
@@ -1530,7 +1568,8 @@ def select_copies(
         where.append("t.id = ?")
         params.append(title_id)
     else:
-        where.append("c.health <> 'bad'")
+        # A copy with a known fault waits for a person to publish it.
+        where.append("c.health = 'ok'")
         where.append("c.needs_trim = 0")
 
     rows = conn.execute(
@@ -1578,7 +1617,10 @@ def _run_ffmpeg(
 
     import select
 
-    proc = subprocess.Popen(run_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # Errors go to a file: a damaged film prints more than a pipe holds, and ffmpeg would
+    # stop and wait for someone to read it.
+    errors = tempfile.TemporaryFile()  # noqa: SIM115
+    proc = subprocess.Popen(run_cmd, stdout=subprocess.PIPE, stderr=errors, text=True)
     last_pct = -1
     try:
         assert proc.stdout is not None
@@ -1600,8 +1642,10 @@ def _run_ffmpeg(
                             on_pct(pct)
             elif proc.poll() is not None:
                 break
-        _, stderr = proc.communicate()
-        return proc.returncode, stderr or ""
+        proc.communicate()
+        size = errors.seek(0, os.SEEK_END)
+        errors.seek(max(0, size - 4096))
+        return proc.returncode, errors.read().decode("utf-8", "replace")
     except BaseException:
         proc.terminate()
         try:
@@ -1610,6 +1654,8 @@ def _run_ffmpeg(
             proc.kill()
             proc.wait()
         raise
+    finally:
+        errors.close()
 
 
 def _report_progress(
@@ -1636,6 +1682,34 @@ def _copy_labels(copy_row: Mapping[str, Any] | sqlite3.Row) -> tuple[str, int | 
     year = _field(copy_row, "year")
     studio = _clean_text(_field(copy_row, "dub_label")) or "unknown"
     return title_label, year, studio
+
+
+def _without_reencode(plan: CopyPlan) -> CopyPlan | None:
+    """The same plan with the picture copied as it is; None when it has to be re-encoded."""
+    if plan.action != "reencode" or plan.media is None or not plan.media.plays_as_is:
+        return None
+    codec = (plan.media.audio[plan.audio_stream_pos].codec or "").lower()
+    return replace(plan, action="remux" if codec == "aac" else "audio_transcode")
+
+
+def sweep_tmp(conn: sqlite3.Connection, settings: Settings) -> int:
+    """Delete half-made and forgotten encodes: files no upload job is waiting to send.
+    One written to in the last ten minutes may belong to a running `aircheck publish`."""
+    waiting = {
+        r[0]
+        for r in conn.execute(
+            """SELECT json_extract(payload, '$.tmp_path') FROM jobs
+               WHERE type = 'publish_upload' AND status <> 'done' AND status <> 'cancelled'"""
+        )
+    }
+    n = 0
+    for f in settings.publish_tmp_dir.glob("copy-*.mp4"):
+        if str(f) not in waiting and time.time() - f.stat().st_mtime > 600:
+            f.unlink(missing_ok=True)
+            n += 1
+    if n:
+        log.info("publish: removed %d leftover encodes", n)
+    return n
 
 
 def prepare_copy(
@@ -1684,46 +1758,59 @@ def prepare_copy(
             else ("transcoding audio" if copy_plan.action == "audio_transcode" else "encoding")
         )
         _report_progress(progress_cb, stage_name, pct=0)
-        want_vaapi = copy_plan.action == "reencode" and vaapi_available()
-        cmd = build_ffmpeg_cmd(copy_plan, copy_plan.path, tmp_out, use_vaapi=want_vaapi)
-        log.info(
-            "copy #%d (%s): running %s%s",
-            copy_plan.copy_id,
-            title_label,
-            copy_plan.action,
-            " (vaapi)" if want_vaapi else "",
-        )
         src_duration_for_pct = copy_plan.media.duration_s if copy_plan.media else 0.0
         on_pct = (
             (lambda pct: _report_progress(progress_cb, stage_name, pct=pct))
             if progress_cb is not None
             else None
         )
-        rc, stderr = _run_ffmpeg(
-            cmd,
-            check_paused=check_paused,
-            duration_s=src_duration_for_pct,
-            on_pct=on_pct,
-        )
-        if rc != 0 and want_vaapi:
-            log.warning(
-                "copy #%d (%s): vaapi encode failed (rc=%d), falling back to libx264: %s",
-                copy_plan.copy_id,
-                title_label,
-                rc,
-                stderr.strip()[:200],
-            )
-            tmp_out.unlink(missing_ok=True)
-            _report_progress(progress_cb, stage_name, pct=0)
-            cmd = build_ffmpeg_cmd(copy_plan, copy_plan.path, tmp_out, use_vaapi=False)
+        # The GPU for all of it, then for the encoding only, then the CPU.
+        ways = [(False, False)]
+        if copy_plan.action == "reencode" and vaapi_available():
+            ways.insert(0, (True, False))
+            if copy_plan.media is not None and copy_plan.media.plays_as_is:
+                ways.insert(0, (True, True))
+        for vaapi, hw_decode in ways:
+            way = " (vaapi, gpu decode)" if hw_decode else " (vaapi)" if vaapi else ""
+            log.info(
+                "copy #%d (%s): running %s%s",
+                copy_plan.copy_id, title_label, copy_plan.action, way,
+            )  # fmt: skip
             rc, stderr = _run_ffmpeg(
-                cmd,
+                build_ffmpeg_cmd(
+                    copy_plan, copy_plan.path, tmp_out, use_vaapi=vaapi, hw_decode=hw_decode
+                ),
                 check_paused=check_paused,
                 duration_s=src_duration_for_pct,
                 on_pct=on_pct,
             )
+            if rc == 0 or not vaapi:
+                break
+            log.warning(
+                "copy #%d (%s): encode%s failed (rc=%d), trying the next way: %s",
+                copy_plan.copy_id, title_label, way, rc, stderr.strip()[-200:],
+            )  # fmt: skip
+            tmp_out.unlink(missing_ok=True)
+            _report_progress(progress_cb, stage_name, pct=0)
         if rc != 0:
-            raise PublishError(f"ffmpeg failed (rc={rc}): {stderr.strip()[:400]}")
+            raise PublishError(f"ffmpeg failed (rc={rc}): {stderr.strip()[-400:]}")
+
+        as_is = _without_reencode(copy_plan)
+        size = tmp_out.stat().st_size if tmp_out.exists() else 0
+        if as_is is not None and size >= src_stat.st_size * REENCODE_KEEP_RATIO:
+            log.info(
+                "copy #%d (%s): re-encoded to %.0f MB of %.0f MB, keeping the original picture",
+                copy_plan.copy_id, title_label, size / 1e6, src_stat.st_size / 1e6,
+            )  # fmt: skip
+            copy_plan = as_is
+            rc, stderr = _run_ffmpeg(
+                build_ffmpeg_cmd(copy_plan, copy_plan.path, tmp_out),
+                check_paused=check_paused,
+                duration_s=src_duration_for_pct,
+                on_pct=on_pct,
+            )
+            if rc != 0:
+                raise PublishError(f"ffmpeg failed (rc={rc}): {stderr.strip()[-400:]}")
 
         if check_paused is not None:
             check_paused()
@@ -1731,7 +1818,7 @@ def prepare_copy(
         src_duration = copy_plan.media.duration_s if copy_plan.media else 0.0
         check = verify_output(tmp_out, src_duration, prober=prober)
         if not check.ok or check.media is None:
-            raise PublishError(f"output verification failed: {'; '.join(check.errors)}")
+            raise OutputRejected(f"output verification failed: {'; '.join(check.errors)}")
 
         if check_paused is not None:
             check_paused()
@@ -1773,11 +1860,11 @@ def upload_prepared(
 ) -> PublishResult:
     """Upload a prepared MP4 to R2, record published_copies, and clean up tmp_path.
 
-    If ``jobs.Defer`` is raised (e.g. paused mid-upload), ``prepared.tmp_path`` is kept
-    on disk so a subsequent retry can upload without re-encoding.
+    ``prepared.tmp_path`` stays on disk when the upload was paused (``jobs.Defer``) or
+    failed, so the next try uploads it without encoding the film again.
     """
     owns_r2 = False
-    deferred = False
+    done = False
     try:
         if check_paused is not None:
             check_paused()
@@ -1836,6 +1923,7 @@ def upload_prepared(
                 ),
             )
 
+        done = True
         _report_progress(progress_cb, "done", pct=100, done=out_size, total=out_size)
         return PublishResult(
             plan=prepared.plan,
@@ -1847,7 +1935,6 @@ def upload_prepared(
             output_size=out_size,
         )
     except jobs.Defer:
-        deferred = True
         raise
     except Exception as exc:  # noqa: BLE001
         log.error("publish upload failed for copy #%d: %s", prepared.copy_id, exc)
@@ -1862,7 +1949,7 @@ def upload_prepared(
     finally:
         if owns_r2 and r2 is not None:
             r2.close()
-        if not deferred:
+        if done:
             prepared.tmp_path.unlink(missing_ok=True)
 
 
@@ -1938,10 +2025,6 @@ def publish_copy(
             progress_cb=progress_cb,
             check_paused=check_paused,
         )
-    except jobs.Defer:
-        if prepared is not None:
-            prepared.tmp_path.unlink(missing_ok=True)
-        raise
     except Exception as exc:  # noqa: BLE001
         log.error("publish failed for copy #%d: %s", plan.copy_id, exc)
         return PublishResult(
@@ -1953,6 +2036,8 @@ def publish_copy(
             error=str(exc),
         )
     finally:
+        if prepared is not None:  # nothing comes back for it here
+            prepared.tmp_path.unlink(missing_ok=True)
         if owns_r2 and r2 is not None:
             r2.close()
 

@@ -1151,3 +1151,189 @@ def test_plan_join_lines_joins_up_by_the_sound(tmp_path):
     m3 = next(x for x in parts if x.path.name == "m3.ts")
     assert m3.inpoint is not None and abs(m3.inpoint - 5) < 0.6, m3  # 90-95 cut off
     assert joins == 2 and why.startswith("gaps filled from the backup"), why
+
+
+def _lion_and_shrek(conn, settings, end=90):
+    """Mbreti Luan at T0 and Shrek at T0 + 3 h, both matched and scheduled by the rule."""
+    with conn:
+        conn.execute("UPDATE iptv_sources SET max_connections = 3")
+    guide = [
+        show("Mbreti Luan", T0, end, original="The Lion King", year=1994),
+        show("Shrek", T0 + 3 * 3600, 90, original="Shrek", year=2001),
+    ]
+    epg.store(conn, settings, "cufo", guide, T0 - 7200)
+    epg.match_films(conn, Matcher(conn, FakeTmdb()), T0 - 7200)
+    assert len(epg.auto_schedule(conn, settings, now=T0 - 7200)) == 2
+
+
+def _recs(conn):
+    return {
+        r["title"]: r
+        for r in conn.execute(
+            """SELECT r.*, p.title, p.start, p.end, t.title_en FROM recordings r
+               JOIN epg_programmes p ON p.id = r.programme_id
+               LEFT JOIN titles t ON t.id = r.title_id"""
+        )
+    }
+
+
+def test_recording_follows_a_new_end(conn, settings):
+    _lion_and_shrek(conn, settings)
+    shrek = show("Shrek", T0 + 3 * 3600, 90, original="Shrek", year=2001)
+
+    def lion(minutes):
+        return show("Mbreti Luan", T0, minutes, original="The Lion King", year=1994)
+
+    epg.store(conn, settings, "cufo", [lion(120), shrek], T0 - 3600)
+    after = settings.record_pad_after_s
+    assert _recs(conn)["Mbreti Luan"]["rec_end"] == T0 + 120 * 60 + after
+    # On air: a later end counts, an earlier one doesn't cut it short.
+    with conn:
+        conn.execute("UPDATE recordings SET status = 'recording'")
+    epg.store(conn, settings, "cufo", [lion(100), shrek], T0 + 600)
+    assert _recs(conn)["Mbreti Luan"]["rec_end"] == T0 + 120 * 60 + after
+    epg.store(conn, settings, "cufo", [lion(150), shrek], T0 + 700)
+    assert _recs(conn)["Mbreti Luan"]["rec_end"] == T0 + 150 * 60 + after
+    # Stopped by hand: it stays stopped.
+    with conn:
+        conn.execute("UPDATE recordings SET rec_end = ?", (T0 + 800,))
+    epg.store(conn, settings, "cufo", [lion(170), shrek], T0 + 900)
+    assert _recs(conn)["Mbreti Luan"]["rec_end"] == T0 + 800
+
+
+def test_recording_follows_its_film_to_another_films_slot(conn, settings):
+    """Tarzan takes Mbreti Luan's slot and Mbreti Luan airs later: nothing vanishes from
+    the guide's start times, so the recording used to stay and save Tarzan as it."""
+    _lion_and_shrek(conn, settings)
+    epg.store(
+        conn, settings, "cufo",
+        [show("Tarzan", T0, 90, original="Tarzan", year=1999),
+         show("Mbreti Luan", T0 + 5400, 90, original="The Lion King", year=1994),
+         show("Shrek", T0 + 3 * 3600, 90, original="Shrek", year=2001)], T0 - 3600,
+    )  # fmt: skip
+    recs = _recs(conn)
+    assert set(recs) == {"Mbreti Luan", "Shrek"}
+    lion = recs["Mbreti Luan"]
+    assert lion["start"] == T0 + 5400 and lion["title_en"] == "The Lion King"
+    assert lion["rec_start"] == T0 + 5400 - settings.record_pad_before_s
+    matches = dict(
+        conn.execute(
+            """SELECT p.title, t.title_en FROM epg_matches m JOIN titles t ON t.id = m.title_id
+               JOIN epg_programmes p ON p.id = m.programme_id"""
+        ).fetchall()
+    )
+    assert matches == {"Mbreti Luan": "The Lion King", "Shrek": "Shrek"}  # none for Tarzan yet
+
+
+def test_replaced_slot_is_settled_by_what_is_on_now(conn, settings):
+    _lion_and_shrek(conn, settings)
+    epg.store(
+        conn, settings, "cufo",
+        [show("Shrek", T0, 90, original="Shrek", year=2001),
+         show("Diçka e panjohur", T0 + 3 * 3600, 90)], T0 - 3600,
+    )  # fmt: skip
+    assert all(r["title_id"] is None for r in _recs(conn).values())
+    epg.match_films(conn, Matcher(conn, FakeTmdb()), T0 - 3600)
+    epg.settle_changed(conn, settings)
+    recs = _recs(conn)
+    assert recs["Shrek"]["title_en"] == "Shrek" and recs["Shrek"]["note"] is None
+    # Nothing says what this is, so it may still be the film under another name: kept.
+    unknown = recs["Diçka e panjohur"]
+    assert unknown["status"] == "scheduled" and unknown["note"] == epg.SLOT_CHANGED
+
+
+def test_replaced_by_an_unwanted_film_is_dropped_unless_asked_for(conn, settings):
+    for by, left in (("rule", 0), ("user", 1)):
+        with conn:
+            conn.execute("DELETE FROM epg_programmes")
+        lion = show("Mbreti Luan", T0, 90, original="The Lion King", year=1994)
+        epg.store(conn, settings, "cufo", [lion], T0 - 7200)
+        epg.match_films(conn, Matcher(conn, FakeTmdb()), T0 - 7200)
+        pid = conn.execute("SELECT id FROM epg_programmes").fetchone()[0]
+        epg.schedule(conn, settings, pid, decided_by=by, now=T0 - 7200)
+        shrek = show("Shrek", T0, 90, original="Shrek", year=2001, genres=["film"])
+        epg.store(conn, settings, "cufo", [shrek], T0 - 3600)
+        assert _recs(conn)["Shrek"]["title_id"] is None
+        epg.match_films(conn, Matcher(conn, FakeTmdb()), T0 - 3600)
+        with conn:
+            conn.execute("UPDATE titles SET animated = 0 WHERE title_en = 'Shrek'")
+        epg.settle_changed(conn, settings)
+        recs = _recs(conn)
+        assert len(recs) == left
+        if left:
+            assert recs["Shrek"]["title_en"] == "Shrek" and recs["Shrek"]["note"] is None
+
+
+def test_tmdb_outage_is_not_no_such_film(conn, settings):
+    class Down(FakeTmdb):
+        def search_movie(self, *a, **k):
+            self.searches.append(a)
+            raise TimeoutError("down")
+
+    epg.store(
+        conn, settings, "cufo",
+        [show("Mbreti Luan", T0 + d * 86400, 90, original="The Lion King", year=1994)
+         for d in (0, 1)], T0,
+    )  # fmt: skip
+    down = Down()
+    assert epg.match_films(conn, Matcher(conn, down), T0 - 60) == 0
+    asked = len(down.searches)
+    assert conn.execute("SELECT count(*) FROM epg_matches").fetchone()[0] == 0
+    assert 0 < asked <= 4  # the second airing doesn't ask again in the same pass
+    assert epg.match_films(conn, Matcher(conn, FakeTmdb()), T0 - 60) == 1
+    assert conn.execute("SELECT count(title_id) FROM epg_matches").fetchone()[0] == 2
+
+
+def test_no_such_film_is_asked_again_after_a_week(conn, settings):
+    """Even when it airs every day: an answer passed on doesn't count as a new one."""
+    tmdb = FakeTmdb()
+    asked = []
+    for day in range(16):
+        now = T0 + day * 86400
+        epg.store(conn, settings, "cufo", [show("Film i Panjohur", now + 3600, 90)], now)
+        asked.append(epg.match_films(conn, Matcher(conn, tmdb), now))
+    assert [d for d, n in enumerate(asked) if n] == [0, 7, 14]
+
+
+def test_guide_outage_is_retried_soon_and_reported_once(conn, settings, monkeypatch):
+    from aircheck import services, streams, telegram
+
+    sent, ok = [], {"cufo": 5, "bang-bang": -1}
+    monkeypatch.setattr(telegram, "send", lambda s, text, **k: sent.append(text) or True)
+    monkeypatch.setattr(streams, "sync_streams", lambda conn: None)
+    monkeypatch.setattr(epg, "refresh", lambda *a, **k: ok)
+    handler = services.job_handlers(settings)(conn)["epg"]
+
+    def run():
+        row = conn.execute(
+            "SELECT id, payload FROM jobs WHERE type = 'epg' AND status = 'queued'"
+        ).fetchone()
+        payload = json.loads(row["payload"]) if row else {"repeat": True}
+        if row:
+            jobs.finish(conn, row["id"])
+        handler(payload)
+        return round(
+            conn.execute(
+                "SELECT run_after - unixepoch() FROM jobs WHERE type = 'epg' AND status = 'queued'"
+            ).fetchone()[0], -1
+        )  # fmt: skip
+
+    assert [run() for _ in range(5)] == [1800, 3600, 7200, 14400, 21600]
+    assert len(sent) == 1 and "bang-bang" in sent[0]
+    ok["bang-bang"] = 3
+    assert run() == settings.epg_refresh_h * 3600
+    ok["bang-bang"] = -1
+    assert run() == 1800  # a new outage starts over
+
+
+def test_repeating_job_cannot_be_cancelled(settings):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        conn = db.connect(settings.db_path)
+        jid = jobs.enqueue(conn, "epg", {"repeat": True}, delay_s=3600)
+        once = jobs.enqueue(conn, "epg", {"repeat": False}, delay_s=3600)
+        for j in (jid, once):
+            client.post(f"/jobs/{j}/cancel", follow_redirects=False)
+        got = dict(conn.execute("SELECT id, status FROM jobs").fetchall())
+        assert got[jid] == "queued" and got[once] == "cancelled"
+        conn.close()

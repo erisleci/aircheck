@@ -768,10 +768,16 @@ def job_action(job_id: int, action: str, conn: sqlite3.Connection = Conn):
             )
             msg = "Downloading it now, outside the night window."
         elif action == "cancel" and j["status"] in ("queued", "failed"):
-            conn.execute(
-                "UPDATE jobs SET status = 'cancelled', updated_at = unixepoch() WHERE id = ?",
+            if p.get("repeat") and j["status"] == "queued":
+                # Each run queues the next one: without it the guide would go stale.
+                return back("/downloads", "That job repeats by itself and can't be cancelled.")
+            gone = conn.execute(
+                """UPDATE jobs SET status = 'cancelled', updated_at = unixepoch()
+                   WHERE id = ? AND status IN ('queued', 'failed')""",
                 (job_id,),
-            )
+            ).rowcount
+            if not gone:
+                return back("/downloads", "That job just started; try again when it ends.")
             if j["type"] == "fetch" and p.get("item_id"):
                 conn.execute(
                     "UPDATE site_items SET status = 'new' WHERE id = ? AND status = 'queued'",

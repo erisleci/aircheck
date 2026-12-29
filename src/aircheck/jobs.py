@@ -88,8 +88,8 @@ def finish(conn: sqlite3.Connection, job_id: int) -> None:
         )
 
 
-def fail(conn: sqlite3.Connection, job: sqlite3.Row, error: str) -> None:
-    final = job["attempts"] >= MAX_ATTEMPTS
+def fail(conn: sqlite3.Connection, job: sqlite3.Row, error: str, final: bool = False) -> None:
+    final = final or job["attempts"] >= MAX_ATTEMPTS
     backoff = min(3600, 60 * 2 ** (job["attempts"] - 1))
     with conn:
         conn.execute(
@@ -139,7 +139,10 @@ def run_one(
             )
     except Exception as e:  # noqa: BLE001
         log.error("job %s failed: %s", job["id"], e)
-        fail(conn, job, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=5)}")
+        fail(
+            conn, job, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=5)}",
+            final=getattr(e, "final", False),
+        )  # fmt: skip
     else:
         finish(conn, job["id"])
     finally:

@@ -3,7 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import struct
+import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -170,10 +173,134 @@ def test_plan_copy_non_compliant_codecs_and_10bit(tmp_path, codec, pix_fmt):
     assert plan.bufsize_k == 2400
 
 
+def test_gpu_decodes_too_and_full_range_colours_are_converted(tmp_path):
+    row = _copy_row(tmp_path)
+    src, dst = Path(row["path"]), tmp_path / "out.mp4"
+    plan = plan_copy(row, media=_media(total_bitrate=5_000_000))
+    cmd = build_ffmpeg_cmd(plan, src, dst, use_vaapi=True, hw_decode=True)
+    assert cmd.index("-hwaccel") < cmd.index("-i")
+    assert cmd[cmd.index("-vf") + 1] == "format=nv12|vaapi,hwupload"
+    cmd = build_ffmpeg_cmd(plan, src, dst, use_vaapi=True)
+    assert "-hwaccel" not in cmd and cmd[cmd.index("-vf") + 1] == "format=nv12,hwupload"
+
+    plan = plan_copy(row, media=_media(pix_fmt="yuvj420p"))
+    assert plan.action == "reencode" and not plan.media.plays_as_is
+    cmd = build_ffmpeg_cmd(plan, src, dst)
+    assert cmd[cmd.index("-vf") + 1] == "scale=in_range=pc:out_range=tv"
+
+
+FASTSTART = (
+    _mp4_box(b"ftyp", b"isom") + _mp4_box(b"moov", b"xxxx") + _mp4_box(b"mdat", b"yyyy" * 100)
+)
+
+
+def _fake_encoder(monkeypatch, *, vaapi=False, fail=lambda cmd: False, size=0):
+    """Stands in for ffmpeg; an encode comes out `size` bytes, a copy as FASTSTART."""
+    cmds = []
+
+    def run(cmd, **kwargs):
+        cmds.append(cmd)
+        if fail(cmd):
+            return 1, "no"
+        encoded = "copy" not in cmd
+        Path(cmd[-1]).write_bytes(FASTSTART + b"\0" * (size if encoded else 0))
+        return 0, ""
+
+    monkeypatch.setattr(publish, "_run_ffmpeg", run)
+    monkeypatch.setattr(publish, "vaapi_available", lambda: vaapi)
+    return cmds
+
+
+@pytest.mark.parametrize(("size", "kept"), [(50_000, False), (95_000, True)])
+def test_a_reencode_that_saves_nothing_is_dropped(settings, tmp_path, monkeypatch, size, kept):
+    row = _copy_row(tmp_path)
+    Path(row["path"]).write_bytes(b"x" * 100_000)
+    cmds = _fake_encoder(monkeypatch, size=size)
+    out = publish.prepare_copy(
+        None, settings, row, prober=lambda _: _media(total_bitrate=5_000_000)
+    )
+    assert out.plan.action == ("remux" if kept else "reencode")
+    assert out.output_size == (len(FASTSTART) if kept else len(FASTSTART) + size)
+    assert len(cmds) == (2 if kept else 1)
+
+
+def test_encoding_falls_back_one_step_at_a_time(settings, tmp_path, monkeypatch):
+    row = _copy_row(tmp_path)
+    Path(row["path"]).write_bytes(b"x" * 100_000)
+    cmds = _fake_encoder(monkeypatch, vaapi=True, fail=lambda c: "h264_vaapi" in c)
+    out = publish.prepare_copy(
+        None, settings, row, prober=lambda _: _media(total_bitrate=5_000_000)
+    )
+    assert out is not None
+    assert [("-hwaccel" in c, "h264_vaapi" in c) for c in cmds] == [
+        (True, True), (False, True), (False, False)
+    ]  # fmt: skip
+
+
+def test_a_picture_that_stops_early_is_rejected_for_good(settings, tmp_path, monkeypatch):
+    row = _copy_row(tmp_path)
+    _fake_encoder(monkeypatch)
+    sound = [AudioStreamInfo(1, 0, "aac", "alb", 2, 128_000, duration_s=4983.0)]
+    media = replace(_media(audio=sound), video_duration_s=1230.0)
+    with pytest.raises(publish.OutputRejected, match="picture lasts 1230s") as e:
+        publish.prepare_copy(None, settings, row, prober=lambda _: media)
+    assert e.value.final  # jobs.run_one doesn't encode the film four more times
+    assert not list(settings.publish_tmp_dir.glob("*"))
+
+
+def test_ffmpeg_that_prints_a_lot_of_errors_does_not_hang():
+    noisy = "import sys; sys.stderr.write('x' * 300_000 + 'the end'); sys.exit(3)"
+    rc, err = publish._run_ffmpeg([sys.executable, "-c", noisy], check_paused=lambda: None)
+    assert rc == 3 and err.endswith("the end") and len(err) == 4096
+
+
+def test_a_faulty_copy_waits_for_a_person(settings, tmp_path):
+    conn = db.connect(settings.db_path)
+    db.migrate(conn)
+    tid, cid = _seed_movie_copy(conn, tmp_path, 1)
+    assert [r["id"] for r in publish.select_copies(conn)] == [cid]
+    with conn:
+        conn.execute("UPDATE copies SET health = 'suspect' WHERE id = ?", (cid,))
+    assert publish.select_copies(conn) == []
+    assert [r["id"] for r in publish.select_copies(conn, title_id=tid)] == [cid]
+    conn.close()
+
+
+def test_failed_upload_keeps_the_encode_and_leftovers_are_swept(settings, tmp_path):
+    from aircheck import jobs
+
+    conn = db.connect(settings.db_path)
+    db.migrate(conn)
+    folder = settings.publish_tmp_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    names = ("copy-1-a.mp4", "copy-2-b.mp4", "copy-3-c.mp4")
+    mine, old, fresh = (folder / n for n in names)
+    for f in (mine, old, fresh):
+        f.write_bytes(b"film")
+        os.utime(f, (1_000_000, 1_000_000))
+    os.utime(fresh)  # being written right now
+    prepared = publish.PreparedCopy(
+        copy_id=1, title_id=1, title_label="x", year=None, studio="s", strategy="c",
+        tmp_path=mine, source_size=1, source_mtime_ns=1, output_sha256="0" * 64,
+        r2_key="v/x.mp4", output_size=4, output_width=1, output_height=1, output_duration_s=1.0,
+    )  # fmt: skip
+
+    class Down:
+        def upload_file(self, *a, **k):
+            raise R2Error("connection refused")
+
+    assert publish.upload_prepared(conn, settings, prepared, r2=Down()).status == "failed"
+    assert mine.is_file()
+    jobs.enqueue(conn, "publish_upload", prepared.to_payload())
+    assert publish.sweep_tmp(conn, settings) == 1
+    assert mine.is_file() and fresh.is_file() and not old.exists()
+    conn.close()
+
+
 def test_plan_copy_strategy_c_vs_e(tmp_path):
     row = _copy_row(tmp_path)
 
-    # 1080p at 1.8 Mbps: Strategy C remuxes (<= 2.0M), Strategy E re-encodes to 1500k
+    # 1080p at 1.8 Mbps: Strategy C remuxes (<= 3.0M), Strategy E re-encodes to 1500k
     m_1080 = _media(height=1080, total_bitrate=1_800_000)
     assert plan_copy(row, strategy="c", media=m_1080).action == "remux"
     plan_e_1080 = plan_copy(row, strategy="e", media=m_1080)
@@ -192,7 +319,7 @@ def test_plan_copy_strategy_c_vs_e(tmp_path):
     assert plan_e_720.bufsize_k == 2000
 
     # SD oversized: Strategy C -> 800k, Strategy E -> 700k
-    m_sd = _media(height=576, total_bitrate=2_500_000)
+    m_sd = _media(height=576, total_bitrate=3_500_000)
     assert plan_copy(row, strategy="c", media=m_sd).video_bitrate_k == 800
     assert plan_copy(row, strategy="e", media=m_sd).video_bitrate_k == 700
 

@@ -66,6 +66,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not jobs.pending(conn, "publish_auto", "repeat", True):
                 jobs.enqueue(conn, "publish_auto", {"repeat": True}, delay_s=60)
 
+            from . import publish
+
+            publish.sweep_tmp(conn, settings)
+
             def held(type_: str) -> bool:
                 return window.held(settings, type_)
 

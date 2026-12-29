@@ -168,16 +168,32 @@ def store(
 ) -> int:
     """Upsert the shows for one channel, then drop programmes in the same span that the
     guide no longer lists (unless a recording points at one: it is re-linked to the new
-    slot of the same title when there is one)."""
+    slot of the same title when there is one). A recording follows its programme: a new
+    end moves its window, and another programme in its slot is handled by _slot_changed."""
     shows = [s for s in shows if s.get("title") and s.get("show_start") and s.get("show_end")]
     if not shows:
         return 0
     decided = dict(conn.execute("SELECT key, kind FROM programme_kinds").fetchall())
+    lo, hi = min(s["show_start"] for s in shows), max(s["show_start"] for s in shows)
+    before = {
+        r["start"]: r
+        for r in conn.execute(
+            """SELECT * FROM epg_programmes WHERE provider = ? AND channel = ?
+               AND start BETWEEN ? AND ?""",
+            (PROVIDER, channel, lo, hi),
+        )
+    }
+    replaced, resized = [], []
     with conn:
         for s in shows:
             year = s.get("year") or None
             guide_kind = classify(s)
             k = kinds.key(s["title"].strip(), (s.get("original_title") or "").strip())
+            old = before.get(s["show_start"])
+            if old is not None and kinds.key(old["title"], old["original_title"]) != k:
+                replaced.append(old)
+            elif old is not None and old["end"] != s["show_end"]:
+                resized.append(old["id"])
             conn.execute(
                 """INSERT INTO epg_programmes (channel, provider, provider_id, start, end,
                        title, original_title, year, kind, categories, description, raw,
@@ -209,7 +225,10 @@ def store(
                     guide_kind,
                 ),
             )
-        lo, hi = min(s["show_start"] for s in shows), max(s["show_start"] for s in shows)
+        for pid in resized:
+            _follow_window(conn, settings, pid, now)
+        for old in replaced:
+            _slot_changed(conn, settings, old, now)
         gone = conn.execute(
             """SELECT * FROM epg_programmes WHERE provider = ? AND channel = ?
                AND start BETWEEN ? AND ? AND last_seen < ?""",
@@ -224,19 +243,9 @@ def store(
                 continue
             if rec["status"] != "scheduled":
                 continue
-            moved = conn.execute(
-                """SELECT e.id FROM epg_programmes e WHERE e.provider = ? AND e.channel = ?
-                   AND e.title = ? AND e.last_seen = ? AND abs(e.start - ?) <= 3 * 3600
-                   AND NOT EXISTS (SELECT 1 FROM recordings r WHERE r.programme_id = e.id)
-                   ORDER BY abs(e.start - ?) LIMIT 1""",
-                (PROVIDER, channel, p["title"], now, p["start"], p["start"]),
-            ).fetchone()
+            moved = _moved_to(conn, p, now)
             if moved:
-                conn.execute(
-                    "UPDATE recordings SET programme_id = ?, updated_at = ? WHERE id = ?",
-                    (moved["id"], now, rec["id"]),
-                )
-                _set_window(conn, settings, rec["id"])
+                _move(conn, settings, rec["id"], moved, now)
                 conn.execute("DELETE FROM epg_programmes WHERE id = ?", (p["id"],))
             else:
                 conn.execute(
@@ -246,10 +255,111 @@ def store(
     return len(shows)
 
 
+SLOT_CHANGED = "the guide now lists another programme in this slot"
+
+
+def _moved_to(conn: sqlite3.Connection, p: sqlite3.Row, now: int) -> int | None:
+    """The slot the guide moved programme `p` to: the nearest one of the same title on its
+    channel, within three hours, that nothing records yet."""
+    r = conn.execute(
+        """SELECT e.id FROM epg_programmes e WHERE e.provider = ? AND e.channel = ?
+           AND e.title = ? AND e.id <> ? AND e.last_seen = ? AND abs(e.start - ?) <= 3 * 3600
+           AND NOT EXISTS (SELECT 1 FROM recordings r WHERE r.programme_id = e.id)
+           ORDER BY abs(e.start - ?) LIMIT 1""",
+        (p["provider"], p["channel"], p["title"], p["id"], now, p["start"], p["start"]),
+    ).fetchone()
+    return r["id"] if r else None
+
+
+def _move(conn: sqlite3.Connection, settings: Settings, rec_id: int, pid: int, now: int) -> None:
+    conn.execute(
+        "UPDATE recordings SET programme_id = ?, updated_at = ? WHERE id = ?",
+        (pid, now, rec_id),
+    )
+    _set_window(conn, settings, rec_id)
+
+
+def _follow_window(conn: sqlite3.Connection, settings: Settings, pid: int, now: int) -> None:
+    """The programme's end changed: so does its recording's. One already running is only
+    made longer, and one stopped by hand stays stopped."""
+    r = conn.execute(
+        """SELECT r.id, r.status, r.rec_end, p.start, p.end, p.kind FROM recordings r
+           JOIN epg_programmes p ON p.id = r.programme_id
+           WHERE p.id = ? AND r.status IN ('scheduled', 'recording')""",
+        (pid,),
+    ).fetchone()
+    if r is None:
+        return
+    if r["status"] == "scheduled":
+        _set_window(conn, settings, r["id"])
+        return
+    end = window(settings, r["start"], r["end"], r["kind"])[1]
+    if now < r["rec_end"] < end:
+        conn.execute("UPDATE recordings SET rec_end = ? WHERE id = ?", (end, r["id"]))
+
+
+def _slot_changed(conn: sqlite3.Connection, settings: Settings, old: sqlite3.Row, now: int) -> None:
+    """The guide put another programme where `old` was. The film match belonged to `old`.
+    A recording follows it to its new slot; when there is none it stays on this one, no
+    longer tied to the old film (the guide may only have corrected the title), until
+    settle_changed knows what is on now."""
+    moved = _moved_to(conn, old, now)
+    if moved:
+        conn.execute(
+            "UPDATE OR IGNORE epg_matches SET programme_id = ? WHERE programme_id = ?",
+            (moved, old["id"]),
+        )
+    conn.execute("DELETE FROM epg_matches WHERE programme_id = ?", (old["id"],))
+    rec = conn.execute(
+        """SELECT * FROM recordings WHERE programme_id = ?
+           AND status IN ('scheduled', 'recording')""",
+        (old["id"],),
+    ).fetchone()
+    if rec is None:
+        return
+    if moved and rec["status"] == "scheduled":
+        _move(conn, settings, rec["id"], moved, now)
+        return
+    conn.execute("UPDATE recordings SET title_id = NULL WHERE id = ?", (rec["id"],))
+    if rec["status"] == "scheduled":
+        conn.execute("UPDATE recordings SET note = ? WHERE id = ?", (SLOT_CHANGED, rec["id"]))
+    _follow_window(conn, settings, old["id"], now)
+
+
+def settle_changed(conn: sqlite3.Connection, settings: Settings) -> None:
+    """Recordings whose slot changed, once its new programme is matched: they get its film,
+    and one the rule made is dropped if that film isn't wanted. Without a match they stay."""
+    rows = conn.execute(
+        GUIDE_SQL + " WHERE r.status IN ('scheduled', 'recording') AND r.title_id IS NULL"
+        " AND m.title_id IS NOT NULL"
+    ).fetchall()
+    for p in rows:
+        rec = conn.execute("SELECT * FROM recordings WHERE id = ?", (p["rec_id"],)).fetchone()
+        why = why_not_wanted(
+            conn, p["title_id"], year_cutoff=settings.year_cutoff, source_animated=animated(p)
+        )
+        with conn:
+            if (rec["status"], rec["decided_by"], rec["note"]) == (
+                "scheduled", "rule", SLOT_CHANGED
+            ) and why:  # fmt: skip
+                conn.execute("DELETE FROM recordings WHERE id = ?", (rec["id"],))
+                log.info("epg: %s no longer recorded, the slot changed: %s", p["title"], why)
+                continue
+            conn.execute(
+                "UPDATE recordings SET title_id = ?, note = nullif(note, ?) WHERE id = ?",
+                (p["title_id"], SLOT_CHANGED, rec["id"]),
+            )
+
+
+ASK_AGAIN_S = 7 * 86400
+PASSED_ON = "passed on"  # epg_matches.method of a "no match" taken from an earlier airing
+
+
 def match_films(conn: sqlite3.Connection, matcher: Matcher, since: int) -> int:
     """Match every film from `since` on that has no epg_matches row yet. A title seen
     before (same title, original title and year) reuses that answer, so TMDB is asked
-    once per film, not once per airing."""
+    once per film, not once per airing. "No such film" is asked again after a week, and
+    a question TMDB didn't answer (it was down) at the next refresh."""
     todo = conn.execute(
         """SELECT p.* FROM epg_programmes p LEFT JOIN epg_matches m ON m.programme_id = p.id
            WHERE p.kind = 'movie' AND p.start >= ? AND m.programme_id IS NULL
@@ -257,15 +367,24 @@ def match_films(conn: sqlite3.Connection, matcher: Matcher, since: int) -> int:
         (since,),
     ).fetchall()
     n = 0
+    unanswered: set[tuple] = set()
     for p in todo:
+        film = (p["title"], p["original_title"] or "", p["year"] or 0)
+        if film in unanswered:
+            continue
         prev = conn.execute(
             """SELECT m.* FROM epg_matches m JOIN epg_programmes e ON e.id = m.programme_id
                WHERE e.title = ? AND coalesce(e.original_title, '') = ?
-               AND coalesce(e.year, 0) = ? ORDER BY m.confirmed_by_user DESC LIMIT 1""",
-            (p["title"], p["original_title"] or "", p["year"] or 0),
+               AND coalesce(e.year, 0) = ?
+               AND (m.confirmed_by_user = 1 OR m.title_id IS NOT NULL
+                    OR (m.method <> 'passed on' AND e.first_seen > ?))
+               ORDER BY m.confirmed_by_user DESC, m.title_id IS NULL LIMIT 1""",
+            (*film, p["first_seen"] - ASK_AGAIN_S),
         ).fetchone()
         if prev:
-            row = (prev["title_id"], prev["confidence"], prev["method"], prev["confirmed_by_user"])
+            # Passed on, "no match" is marked: only a real answer keeps for a week.
+            method = prev["method"] if prev["title_id"] or prev["confirmed_by_user"] else PASSED_ON
+            row = (prev["title_id"], prev["confidence"], method, prev["confirmed_by_user"])
         else:
             r = matcher.match(
                 Query(
@@ -275,6 +394,9 @@ def match_films(conn: sqlite3.Connection, matcher: Matcher, since: int) -> int:
                     source=f"epg:{PROVIDER}",
                 )
             )
+            if r.title_id is None and r.incomplete:
+                unanswered.add(film)
+                continue
             row = (r.title_id, r.confidence, r.method or r.status, 0)
             n += 1
         with conn:
@@ -315,6 +437,7 @@ def refresh(
     if matcher is not None:
         n = match_films(conn, matcher, now - 6 * 3600)
         log.info("epg: matched %d new film titles", n)
+    settle_changed(conn, settings)
     if settings.record_wanted:
         scheduled = auto_schedule(conn, settings, now)
         if scheduled:
