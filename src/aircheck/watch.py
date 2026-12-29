@@ -122,6 +122,8 @@ Identify what is currently airing and return JSON matching the schema:
 - year: integer release year of that specific movie (or series start year), or null if unsure.
   Be careful to distinguish original films from sequels, prequels, and remakes using
   the specific characters, costumes, scenes, and 2D vs 3D animation style.
+- animated: true if the picture itself is drawn, stop-motion or fully computer-animated;
+  false for live action, also when animated characters appear among real people.
 - confidence: "high", "medium", or "low".
   ONLY use "high" when unmistakable character designs, art style, or on-screen title/credits
   clearly identify a specific known film or show. These channels frequently air European,
@@ -180,6 +182,7 @@ RESPONSE_SCHEMA = {
         "kind": {"type": "STRING", "enum": list(VALID_KINDS)},
         "title": {"type": "STRING", "nullable": True},
         "year": {"type": "INTEGER", "nullable": True},
+        "animated": {"type": "BOOLEAN", "nullable": True},
         "confidence": {"type": "STRING", "enum": list(VALID_CONF)},
         "is_credits": {"type": "BOOLEAN"},
         "reasoning": {"type": "STRING"},
@@ -193,11 +196,14 @@ OPENAI_RESPONSE_SCHEMA = {
         "kind": {"type": "string", "enum": list(VALID_KINDS)},
         "title": {"type": ["string", "null"]},
         "year": {"type": ["integer", "null"]},
+        "animated": {"type": ["boolean", "null"]},
         "confidence": {"type": "string", "enum": list(VALID_CONF)},
         "is_credits": {"type": "boolean"},
         "reasoning": {"type": "string"},
     },
-    "required": ["kind", "title", "year", "confidence", "is_credits", "reasoning"],
+    "required": [
+        "kind", "title", "year", "animated", "confidence", "is_credits", "reasoning",
+    ],  # fmt: skip
     "additionalProperties": False,
 }
 
@@ -218,7 +224,9 @@ class ProbeResult:
     wanted_reason: str | None = None
     sheet_path: Path | None = None
     raw_json: str = ""
-    continues: bool = False  # an "unknown" that the continuity check matched to the open film
+    animated: bool | None = None  # what the model saw, to tell films of one name apart
+    continues: bool = False  # the continuity check matched these frames to the open film
+    renames: bool = False  # the same, but this reading knows the film's title better
 
 
 @dataclass
@@ -536,10 +544,12 @@ def parse_detection_json(raw: str) -> ProbeResult:
         year = y if 1900 <= y <= 2100 else None
     else:
         year = None
+    animated = data.get("animated")
     return ProbeResult(
         kind=kind,
         title=title,
         year=year,
+        animated=animated if isinstance(animated, bool) else None,
         confidence=conf,
         is_credits=bool(data.get("is_credits")),
         reasoning=str(data.get("reasoning") or "").strip(),
@@ -860,6 +870,7 @@ def resolve_probe(
             title_en=probe.title,
             original_title=probe.title,
             year=probe.year,
+            animated=probe.animated,
             source="watch",
         )
     )
@@ -870,7 +881,12 @@ def resolve_probe(
             probe.tmdb_id = t["tmdb_id"]
             probe.resolved_title = t["title_en"] or t["original_title"] or t["title_sq"]
             probe.resolved_year = t["year"]
-            reason = why_not_wanted(conn, t["id"], year_cutoff=settings.year_cutoff)
+            reason = why_not_wanted(
+                conn,
+                t["id"],
+                year_cutoff=settings.year_cutoff,
+                source_animated=bool(probe.animated),
+            )
             probe.wanted = reason is None
             probe.wanted_reason = reason
             return probe
@@ -888,13 +904,18 @@ def resolve_probe(
             ).fetchone()
             if existing is not None:
                 probe.title_id = existing["id"]
-                reason = why_not_wanted(conn, existing["id"], year_cutoff=settings.year_cutoff)
+                reason = why_not_wanted(
+                    conn,
+                    existing["id"],
+                    year_cutoff=settings.year_cutoff,
+                    source_animated=bool(probe.animated),
+                )
                 probe.wanted = reason is None
                 probe.wanted_reason = reason
             elif top.year is not None and top.year >= settings.year_cutoff:
                 probe.wanted = False
                 probe.wanted_reason = f"from {top.year}"
-            elif not top.animated:
+            elif not (top.animated or probe.animated):
                 probe.wanted = False
                 probe.wanted_reason = "not animated"
             else:
@@ -1036,6 +1057,20 @@ def _same_probe(row: sqlite3.Row, probe: ProbeResult) -> bool:
     if not (a and b and a == b):
         return False
     return _years_compatible(row["year"], probe.resolved_year or probe.year)
+
+
+def _repeats_reading(row: sqlite3.Row | None, probe: ProbeResult) -> bool:
+    """Whether the model gave this same title in the probe `row` too, even if the
+    continuity check set it aside there (its answer is still in raw_json)."""
+    if row is None:
+        return False
+    if _same_probe(row, probe):
+        return True
+    try:
+        before = normalize(str(json.loads(row["raw_json"] or "{}").get("title") or ""))
+    except (ValueError, AttributeError):
+        return False
+    return bool(before) and before == normalize(probe.title or "")
 
 
 def _conf_rank(c: str | None) -> int:
@@ -1351,6 +1386,38 @@ def apply_probe(
             return 0
         return max(0, seg_ts - int(first_miss))
 
+    # ---- Case 2b: same film, and this reading knows its title better ----
+    if probe.renames:
+        log.info(
+            "watch %s: %r is really %r",
+            watch["stream_name"],
+            cur["detected_title"],
+            probe.resolved_title or probe.title,
+        )
+        with conn:
+            conn.execute(
+                """UPDATE watch_airings
+                   SET last_seen_at = ?, probes = probes + 1, confidence = ?, tmdb_id = ?,
+                       title_id = ?, detected_title = ?, detected_year = ?, wanted = ?,
+                       wanted_reason = ?
+                   WHERE id = ?""",
+                (
+                    max(cur["last_seen_at"], seg_end_ts),
+                    probe.confidence,
+                    probe.tmdb_id,
+                    probe.title_id,
+                    probe.resolved_title or probe.title,
+                    probe.resolved_year or probe.year,
+                    None if probe.wanted is None else int(probe.wanted),
+                    probe.wanted_reason,
+                    cur["id"],
+                ),
+            )
+        record_probe(cur["id"])
+        renamed = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (cur["id"],)).fetchone()
+        _notify_wanted(conn, settings, watch, renamed, notify)
+        return conn.execute("SELECT * FROM watch_airings WHERE id = ?", (cur["id"],)).fetchone()
+
     # ---- Case 3: promo / blank / unknown (possible ad break or end of movie) ----
     # Somebody pressed Save on this film, so its own series' name is no reason to end it.
     in_series = (
@@ -1393,7 +1460,14 @@ def apply_probe(
     guarded = (
         cur["wanted"] == 1 or cur["keep_requested"]
     ) and seg_ts - cur["started_at"] < MIN_MOVIE_S
-    prev_confirmed = agreed if guarded else title_card or (
+    # Nor does a guess outweigh a title we are surer of, however often it is repeated: "Five
+    # Weeks in a Balloon" (medium) replaced a film whose credits had been read (high). Only
+    # MAX_AD_BREAK_S without a sign of the film ends it then.
+    weaker = (
+        _conf_rank(probe.confidence) < _conf_rank(cur["confidence"])
+        and seg_ts - cur["started_at"] < MIN_MOVIE_S
+    )
+    prev_confirmed = not weaker and (agreed if guarded else title_card or (
         prev_probe is not None
         and (
             _same_probe(prev_probe, probe)
@@ -1403,8 +1477,8 @@ def apply_probe(
                 and prev_probe["airing_id"] != cur["id"]
             )
         )
-    )
-    if (guarded or cur["probes"] >= 2) and not prev_confirmed:
+    ))
+    if (guarded or weaker or cur["probes"] >= 2) and not prev_confirmed:
         if miss_span_s() < MAX_AD_BREAK_S:
             record_probe(None)
             return cur
@@ -2197,6 +2271,32 @@ def _continuity_reference_segments(
     return found or None
 
 
+def _title_in_doubt(
+    conn: sqlite3.Connection, cur: sqlite3.Row, probe: ProbeResult, now: int
+) -> bool:
+    """Whether `probe`, which names a title, may be a misreading of the open film `cur`, or
+    show that `cur` was one. Two sure readings are left to the hysteresis in `apply_probe`:
+    a sequel looks the same to the continuity check."""
+    if _same_programme(cur, probe):
+        return False
+    young = now - cur["started_at"] < MIN_MOVIE_S
+    if probe.confidence == "high":
+        return (
+            probe.kind == "movie"
+            and cur["confidence"] != "high"
+            and young
+            and not cur["keep_requested"]
+        )
+    if _conf_rank(probe.confidence) > _conf_rank(cur["confidence"]):
+        return False
+    last = conn.execute(
+        "SELECT * FROM watch_probes WHERE watch_id = ? ORDER BY id DESC LIMIT 1",
+        (cur["watch_id"],),
+    ).fetchone()
+    # A film can end after 45 min, and its sequel may follow: believe a repeated guess then.
+    return young or not _repeats_reading(last, probe)
+
+
 def check_continuity(
     conn: sqlite3.Connection,
     watch: sqlite3.Row,
@@ -2206,20 +2306,27 @@ def check_continuity(
     det: FrameDetector,
     now: int,
 ) -> ProbeResult:
-    """For an "unknown" probe while a film is open, ask `det` whether the frames are the
+    """For a probe that doesn't name the open film, ask `det` whether the frames are the
     same programme as that film's last identified frames (top/bottom on one sheet). It
     compares pictures, not titles, so a wrong title on the film is not reinforced. A
     confident yes sets `probe.continues`, which keeps the film open in `apply_probe`.
     Long unidentifiable stretches (obscure 2D films with no title card in view) would
-    otherwise close the film as an ad break and skip it as too short."""
+    otherwise close the film as an ad break and skip it as too short.
+
+    A probe that names another title is asked about too when one reading is surer than the
+    other, and only a high-confidence yes counts (at medium it mixed up lookalikes). The
+    surer title then stands: a guess is set aside, or a guessed film gets its real name."""
     same_fn = getattr(det, "same_programme", None)
-    if probe.kind != "unknown" or same_fn is None or not watch["current_airing_id"]:
+    named = probe.kind in ("movie", "episode") and bool(probe.title)
+    if not (named or probe.kind == "unknown") or same_fn is None or not watch["current_airing_id"]:
         return probe
     cur = conn.execute(
         "SELECT * FROM watch_airings WHERE id = ? AND status = 'watching'",
         (watch["current_airing_id"],),
     ).fetchone()
     if cur is None or cur["kind"] != "movie" or now - cur["started_at"] > CONTINUITY_MAX_RUN_S:
+        return probe
+    if named and not _title_in_doubt(conn, cur, probe, now):
         return probe
     ref_segs = _continuity_reference_segments(conn, seg_dir, cur)
     if not ref_segs:
@@ -2246,7 +2353,22 @@ def check_continuity(
     verdict = "same as" if res.same else "not"
     note = f"[continuity: {verdict} {title} ({res.confidence}): {res.reasoning}]"
     probe.reasoning = f"{probe.reasoning} {note}".strip()
-    probe.continues = res.same and res.confidence in ("high", "medium")
+    if not named:
+        probe.continues = res.same and res.confidence in ("high", "medium")
+    elif res.same and res.confidence == "high":
+        if probe.confidence == "high":
+            probe.renames = True
+        else:
+            guess = probe.resolved_title or probe.title
+            return ProbeResult(
+                kind="unknown",
+                confidence="low",
+                is_credits=probe.is_credits,
+                reasoning=f"Set aside {guess!r} ({probe.confidence}). {probe.reasoning}",
+                sheet_path=probe.sheet_path,
+                raw_json=probe.raw_json,
+                continues=True,
+            )
     return probe
 
 
