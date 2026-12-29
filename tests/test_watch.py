@@ -1530,3 +1530,158 @@ def test_one_title_card_does_not_end_a_film_we_want(tmp_path: Path, kept: bool):
         cur = probe(20, **KLAUS)  # read twice: it really changed
         assert cur["detected_title"] == "Klaus"
     conn.close()
+
+
+def _unknowns(tmp_path: Path):
+    """A watch and a prober that also runs flag_unknown, as the live loop does."""
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+    wid = watch.create_watch(
+        conn, source_id=_add_source(conn, "p"), stream_name="Kids",
+        stream_url="http://example.invalid/1.ts",
+    )  # fmt: skip
+    sent: list[str] = []
+
+    def probe(minute: int, kind: str, title: str | None = None, conf: str = "high", wanted=None):
+        def row():
+            return conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+
+        ts = 1_000_000 + minute * 60
+        p = watch.ProbeResult(kind=kind, title=title, confidence=conf, wanted=wanted)
+        watch.apply_probe(conn, s, row(), p, seg_ts=ts, seg_end_ts=ts + 120, now=ts + 120)
+        return watch.flag_unknown(conn, s, row(), notify=lambda t: bool(sent.append(t)) or True)
+
+    def spans():
+        return [
+            ((u["started_at"] - 1_000_000) // 60, (u["ended_at"] - 1_000_000) // 60)
+            for u in conn.execute("SELECT * FROM watch_unknowns ORDER BY started_at")
+        ]
+
+    return s, conn, probe, spans, sent
+
+
+def test_unidentified_stretch_is_listed_once(tmp_path: Path):
+    s, conn, probe, spans, sent = _unknowns(tmp_path)
+    probe(0, "episode", "Huntik")
+    for m in (10, 20, 30, 40):
+        assert probe(m, "unknown", conf="low") is None  # still going
+    assert probe(50, "episode", "Angel's Friends") is not None
+    assert probe(60, "episode", "Angel's Friends") is None
+    assert spans() == [(2, 50)]
+    assert len(sent) == 1 and "48 min" in sent[0]
+    conn.close()
+
+
+def test_film_readings_that_came_to_nothing_are_unidentified(tmp_path: Path):
+    # The Little Mermaid (1998): recognised 20 min in, then skipped as too short.
+    s, conn, probe, spans, sent = _unknowns(tmp_path)
+    probe(0, "episode", "Huntik")
+    probe(10, "unknown", conf="low")
+    probe(20, "promo", conf="medium")
+    probe(30, "movie", "The Little Mermaid", "medium", True)
+    probe(41, "movie", "The Little Mermaid", "medium", True)
+    probe(52, "episode", "Angel's Friends")
+    probe(55, "episode", "Angel's Friends")
+    note = conn.execute("SELECT note FROM watch_airings").fetchone()["note"]
+    assert note.startswith("too short")
+    assert spans() == [(2, 52)]
+    conn.close()
+
+
+def test_a_single_wrong_film_reading_stays_in_the_stretch(tmp_path: Path):
+    # Westward Ho!: unknown throughout, then one "Pocahontas II" that was dropped.
+    s, conn, probe, spans, sent = _unknowns(tmp_path)
+    probe(0, "episode", "Huntik")
+    for m in (23, 29, 35, 38):
+        probe(m, "unknown", conf="low")
+    assert probe(48, "movie", "Pocahontas II", "high", False) is None
+    probe(53, "episode", "Simsala Grimm")
+    probe(56, "episode", "Simsala Grimm")
+    assert spans() == [(2, 53)]
+    conn.close()
+
+
+def test_known_programmes_and_short_gaps_are_not_listed(tmp_path: Path):
+    s, conn, probe, spans, sent = _unknowns(tmp_path)
+    probe(0, "episode", "Huntik")
+    probe(10, "unknown", conf="low")
+    probe(20, "unknown", conf="low")
+    probe(30, "episode", "Huntik")  # 28 min: an episode, not a film
+    # An unwanted film cut off early is known all the same.
+    probe(40, "movie", "Tarzan II", "high", False)
+    probe(50, "movie", "Tarzan II", "high", False)
+    probe(62, "unknown", conf="low")
+    probe(72, "episode", "Huntik")
+    probe(75, "episode", "Huntik")
+    for m in range(85, 145, 10):
+        probe(m, "promo", conf="medium")
+    probe(145, "episode", "Huntik")
+    assert spans() == [] and sent == []
+    conn.close()
+
+
+def test_endless_unknown_stretch_is_listed_while_buffered(tmp_path: Path):
+    s, conn, probe, spans, sent = _unknowns(tmp_path)
+    probe(0, "episode", "Huntik")
+    for m in range(10, 260, 10):
+        probe(m, "unknown", conf="low")
+    assert spans() == [(2, 192)]
+    probe(260, "episode", "Huntik")
+    assert spans() == [(2, 192), (200, 260)]
+    conn.close()
+
+
+def test_unknown_stretch_routes(tmp_path: Path, monkeypatch):
+    s, conn, probe, spans, sent = _unknowns(tmp_path)
+    wid = conn.execute("SELECT id FROM stream_watches").fetchone()["id"]
+    now = int(time.time())
+    sheets = watch.watch_sheets_dir(s, wid)
+    sheets.mkdir(parents=True, exist_ok=True)
+    for name in ("77.jpg", "77-verify.jpg"):
+        (sheets / name).write_bytes(b"x")
+
+    def add(start: int) -> int:
+        return conn.execute(
+            "INSERT INTO watch_unknowns (watch_id, started_at, ended_at) VALUES (?, ?, ?)",
+            (wid, start, start + 3000),
+        ).lastrowid
+
+    with conn:
+        uid, other, old = add(now - 7200), add(now - 3600), add(now - 20 * 3600)
+        conn.execute(
+            """INSERT INTO watch_probes (watch_id, probed_at, segment_ts, kind, sheet_path)
+               VALUES (?, 77, ?, 'unknown', ?)""",
+            (wid, now - 7000, str(sheets / "77.jpg")),
+        )
+    exported = []
+
+    def export(c, st, w, a):
+        exported.append(dict(a))
+        return tmp_path / "film.ts" if len(exported) > 1 else None
+
+    monkeypatch.setattr(watch, "export_airing", export)
+    film = SimpleNamespace(
+        tmdb_id=275186, title="Westward Ho!", original_title="Westward Ho!", year=1988
+    )
+    app = create_app(s)
+    with TestClient(app) as client:
+        app.state.tmdb = SimpleNamespace(movie_details=lambda ref: film)
+        page = client.get("/watch").text
+        assert f"/watch/unknown/{uid}/save" in page and "77-verify.jpg" in page
+        assert f"/watch/unknown/{old}/save" not in page  # its start is no longer buffered
+        r = client.post(f"/watch/unknown/{uid}/save", data={"tmdb_id": "nonsense"})
+        assert "paste the film" in r.text and exported == []
+        link = {"tmdb_id": "https://www.themoviedb.org/movie/275186-westward-ho"}
+        # Nothing buffered: it stays listed and leaves no airing behind.
+        r = client.post(f"/watch/unknown/{uid}/save", data=link)
+        assert "No buffered segments" in r.text and f"/watch/unknown/{uid}/save" in r.text
+        assert conn.execute("SELECT count(*) FROM watch_airings").fetchone()[0] == 0
+        r = client.post(f"/watch/unknown/{uid}/save", data=link)
+        assert "queued for ingest" in r.text and f"/watch/unknown/{uid}/save" not in r.text
+        assert (exported[1]["detected_title"], exported[1]["tmdb_id"]) == ("Westward Ho!", 275186)
+        assert exported[1]["started_at"] == now - 7200
+        r = client.post(f"/watch/unknown/{other}/dismiss")
+        assert f"/watch/unknown/{other}/save" not in r.text
+        assert client.post(f"/watch/unknown/{uid}/save", data=link).status_code == 404
+    conn.close()
