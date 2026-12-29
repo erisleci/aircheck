@@ -2018,3 +2018,46 @@ def test_what_the_model_saw_reaches_the_matcher(tmp_path: Path):
     out = watch.resolve_probe(conn, s, p, tmdb=Tmdb())
     assert (out.tmdb_id, out.resolved_year, out.wanted) == (272271, 1986, True)
     conn.close()
+
+
+def test_other_feeds_of_a_watched_channel(tmp_path: Path, monkeypatch):
+    from aircheck.channels import same_channel
+
+    assert same_channel("AL: TAO TAO ᴿᴬᵂ", "|ALB| TAO TAO HD")
+    assert same_channel("AL: TAO TAO ᴿᴬᵂ", "GOLD: TAO TAO ᴴᴰ", "ALBANIA KIDS")
+    assert not same_channel("AL: TAO TAO ᴿᴬᵂ", "GOLD: TAO TAO ᴴᴰ", "ROMANIA")
+    assert not same_channel("AL: TAO TAO", "AL: TAO TAO 2")
+    assert not same_channel("AL: KIDS", "|ALB| KIDS HD")  # could be any channel
+
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+    own = _add_source(conn, "own", watch_only=1)
+    spare = _add_source(conn, "spare", watch_only=1)
+    busy = _add_source(conn, "busy", watch_only=1)
+    _add_source(conn, "recordings")
+    wid = watch.create_watch(
+        conn, source_id=own, stream_name="AL: TAO TAO ᴿᴬᵂ", stream_url="http://own/1.ts"
+    )
+    watch.create_watch(conn, source_id=busy, stream_name="AL: SOFIA", stream_url="http://busy/9.ts")
+    lists = {
+        "own": [("AL: TAO TAO ᴿᴬᵂ", "http://own/1.ts"), ("AL: TAO TAO HD", "http://own/2.ts")],
+        "spare": [("|ALB| TAO TAO HD", "http://spare/3.ts"), ("|TR| TAO TAO", "http://spare/4.ts")],
+    }
+
+    def search(src, query, client=None, *, limit=50):
+        return [watch.streams.LiveStream(n, None, u) for n, u in lists[src["name"]]]
+
+    monkeypatch.setattr(watch.streams, "search_live_streams", search)
+    feeds = watch.other_feeds(conn, wid)
+    assert [(f["source_id"], f["stream_url"]) for f in feeds] == [
+        (own, "http://own/2.ts"),
+        (spare, "http://spare/3.ts"),
+    ]
+    w = watch.Watcher(s, lambda: conn)
+    assert len(w._watch_streams(conn, wid)) == 1  # only looked up once a feed breaks up
+    w.alternates[wid] = (0.0, feeds)
+    assert [r["stream_url"] for r in w._watch_streams(conn, wid)] == [
+        "http://own/1.ts", "http://own/2.ts", "http://spare/3.ts",
+    ]  # fmt: skip
+    conn.close()

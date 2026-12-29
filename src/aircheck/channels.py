@@ -63,6 +63,20 @@ def albanian_group(group: str | None) -> bool:
     return bool(group and _ALBANIAN_GROUP.search(fold(group)))
 
 
+# Names too common to tell which channel they mean.
+VAGUE = {"", "KIDS", "FILM", "FILMA", "MOVIE", "MOVIES", "CINEMA", "SPORT", "MUSIC", "NEWS"}
+
+
+def same_channel(name: str, other: str, other_group: str | None = None) -> bool:
+    """Whether the stream `other` is another feed of the Albanian channel in `name`."""
+    prefix, bare, tags = stream_key(other)
+    if bare in VAGUE or bare != stream_key(name)[1] or tags & SKIP:
+        return False
+    if prefix in ALBANIAN_PREFIX:
+        return True
+    return (prefix is None or prefix in TIER_PREFIX) and albanian_group(other_group)
+
+
 def channel_for_stream(name: str, group: str | None = None) -> tuple[Channel, int] | None:
     """The channel a provider stream carries and its priority (lower first), or None.
     `group` is the provider's category or group-title, when it has one."""

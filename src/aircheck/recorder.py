@@ -44,7 +44,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import fingerprint, jobs, streams
+from . import fingerprint, jobs, media, streams
 from .channels import BY_KEY
 from .config import Settings
 from .epg import connections
@@ -58,6 +58,9 @@ KEEP_SEGMENTS_S = 2 * 86400  # a finished recording's segments are kept this lon
 RETRIES_PER_STREAM = 3  # for a stream that played for a while, then dropped
 HARD_FAIL_S = 30  # dying sooner than this means the stream is broken: try the next
 HEALTHY_RUN_S = 120  # a stream that played this long was fine: old failures are forgiven
+CHOPPY_RUN = 2  # this many broken-up segments in a row: do something about the stream
+CHOPPY_RETRY_S = 600  # how long until a stream that was tried is worth trying again
+CHOPPY = "the picture and sound break up (the source's feed is bad)"
 STALL_S = 90  # no new bytes for this long: the stream is dead even if ffmpeg isn't
 
 
@@ -645,6 +648,9 @@ class Capture:
         self.source_id: int | None = None  # the provider of the running stream
         self.played = False  # the running stream has delivered data
         self.checked: set[int] = set()  # segments already checked for the placeholder
+        self.heard: set[int] = set()  # segments already checked for breaking up
+        self.choppy_run = 0  # broken-up segments in a row
+        self.tried: dict[object, float] = {}  # stream -> when it was last started
 
     @property
     def stream(self) -> sqlite3.Row | None:
@@ -697,7 +703,7 @@ class Capture:
         logf.flush()
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=logf)
         logf.close()
-        self.started = self.last_growth = now
+        self.started = self.last_growth = self.tried[st["id"]] = now
         self.last_bytes = self._bytes()
         self.played = False
         log.info("capture %s: started %s (%s)", self.label, st["name"], st["provider"])
@@ -729,6 +735,39 @@ class Capture:
             if blank(p, seconds=8):
                 return p
         return None
+
+    def _breaks_up(self) -> bool:
+        """Listen to each segment once it is complete; True once CHOPPY_RUN in a row
+        break up. They are kept: broken minutes still show which film was on."""
+        for t, p in segments(self.dir)[:-1]:
+            if t < self.started - 2 or t in self.heard:
+                continue
+            self.heard.add(t)
+            self.choppy_run = self.choppy_run + 1 if media.choppy_minutes(p)[0] else 0
+        return self.choppy_run >= CHOPPY_RUN
+
+    def _leave_choppy(self, now: float) -> bool:
+        """Move to the next stream that wasn't tried lately, or else reconnect to this one
+        when it has been on for CHOPPY_RETRY_S. False when there is nothing to try yet:
+        a source's feed can stay broken for hours, and each move costs a few seconds."""
+        st = self.stream
+        self._reload()
+        n = len(self.streams)
+        nxt = next(
+            (i % n for i in range(self.idx + 1, self.idx + n + 1)
+             if now - self.tried.get(self.streams[i % n]["id"], float("-inf")) >= CHOPPY_RETRY_S
+             and self._has_slot(self.streams[i % n]["source_id"], self)),
+            None,
+        )  # fmt: skip
+        if nxt is None:
+            return False
+        self.stop()
+        self.idx, self.fails, self.choppy_run = nxt, 0, 0
+        to = self.streams[nxt]
+        log.warning("capture %s: %s (%s): %s; trying %s (%s)", self.label, st["name"],
+                    st["provider"], CHOPPY, to["name"], to["provider"])  # fmt: skip
+        self.next_try = now + 2
+        return True
 
     def _drop_leftover_placeholders(self) -> int:
         """Once ffmpeg has stopped, check every segment this run wrote that wasn't checked
@@ -780,13 +819,17 @@ class Capture:
             self._failed(now, f"{st['name']} ({st['provider']}): {PLACEHOLDER}", hard=True)
             self.next_try = now + PLACEHOLDER_WAIT_S
             return
+        broken = self._breaks_up()
+        if broken and self._leave_choppy(now):
+            self.error = CHOPPY
+            return
         b = self._bytes()
         if b != self.last_bytes:
             self.last_bytes, self.last_growth = b, now
             self.played = True
             if now - self.started > HEALTHY_RUN_S:  # it has been running fine: forgive old failures
                 self.fails = 0
-                self.error = ""
+                self.error = CHOPPY if broken else ""
         elif now - self.last_growth > STALL_S:
             self.stop()
             self._failed(now, f"{st['name']} ({st['provider']}): no data for {STALL_S} s",

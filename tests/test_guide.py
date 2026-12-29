@@ -190,6 +190,13 @@ def test_recorder_fails_without_segments(conn, settings):
     assert r["status"] == "failed" and "wasn't running" in r["note"]
 
 
+def guide_text(client, query=""):
+    """Today and tomorrow: late in the evening, a film an hour ahead is tomorrow's."""
+    pages = [client.get(f"/guide?day={d}{query}") for d in (0, 1)]
+    assert all(r.status_code == 200 for r in pages)
+    return "".join(r.text for r in pages)
+
+
 def test_guide_page_and_record_button(settings):
     import time
 
@@ -206,10 +213,9 @@ def test_guide_page_and_record_button(settings):
             [show("Mbreti Luan", now + 3600, 90, original="The Lion King", year=1994),
              show("Sfungjerbob", now + 600, 20)], now,
         )  # fmt: skip
-        r = client.get("/guide")
-        assert r.status_code == 200
-        assert "Mbreti Luan" in r.text and "Sfungjerbob" not in r.text
-        assert "Sfungjerbob" in client.get("/guide?all=1").text
+        text = guide_text(client)
+        assert "Mbreti Luan" in text and "Sfungjerbob" not in text
+        assert "Sfungjerbob" in guide_text(client, "&all=1")
         pid = conn.execute("SELECT id FROM epg_programmes WHERE kind = 'movie'").fetchone()[0]
         r = client.post(f"/guide/{pid}/record", data={"back_to": "/guide?day=0"})
         assert r.status_code == 200 and "will be recorded" in r.text
@@ -998,7 +1004,7 @@ def test_guide_test_now_button(settings):
         epg.store(conn, settings, "cufo", [show("Mbreti Luan", now + 7200, 90, year=1994)], now)
         pid = conn.execute("SELECT id FROM epg_programmes").fetchone()[0]
         rid, _ = epg.schedule(conn, settings, pid, now=now)
-        assert "Test now" in client.get("/guide").text
+        assert "Test now" in guide_text(client)
         r = client.post(f"/recordings/{rid}/test", data={"back_to": "/guide"})
         assert "Testing the channel" in r.text and "Test queued" in r.text
         client.post(f"/recordings/{rid}/test", data={"back_to": "/guide"})
@@ -1337,3 +1343,96 @@ def test_repeating_job_cannot_be_cancelled(settings):
         got = dict(conn.execute("SELECT id, status FROM jobs").fetchall())
         assert got[jid] == "queued" and got[once] == "cancelled"
         conn.close()
+
+
+# ---- a feed that breaks up ----------------------------------------------------------------
+
+
+def sound(path, expr, seconds=62):
+    import subprocess
+
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "color=c=gray:s=64x36:r=25",
+         "-f", "lavfi", "-i", f"aevalsrc='{expr}':s=48000", "-t", str(seconds),
+         "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-f", "mpegts", str(path)],
+        check=True,
+    )  # fmt: skip
+    return path
+
+
+TONE = "0.3*sin(2*PI*440*t)"
+
+
+def test_choppy_minutes_hears_a_feed_that_breaks_up(tmp_path):
+    from aircheck import media
+
+    # a scrap of sound every nine frames, from the second minute on
+    late = sound(tmp_path / "late.ts", f"{TONE}*if(lt(t,60),1,lt(mod(t,0.36),0.05))", 180)
+    minutes, length = media.choppy_minutes(late)
+    assert minutes == [1, 2] and length == pytest.approx(3, abs=0.05)
+    health = media.health_check(late, media.probe(late))
+    assert health.status == "bad" and "break up for 2 of 3 min (from 0:01:00)" in health.reasons[0]
+    # steady sound, silence, and uneven speech-like pauses are all fine
+    for name, expr in [
+        ("tone", TONE),
+        ("silent", "0"),
+        ("words", f"{TONE}*gt(sin(5*t)+sin(8.3*t)+sin(12.7*t),0)"),
+    ]:
+        assert media.choppy_minutes(sound(tmp_path / f"{name}.ts", expr))[0] == [], name
+
+
+def test_capture_leaves_a_feed_that_breaks_up(settings, monkeypatch):
+    from aircheck import recorder, streams
+
+    broken = {"http://p/1.ts"}
+    playing = []
+
+    class Proc:
+        def __init__(self, cmd, **kw):
+            playing.append(cmd[cmd.index("-i") + 1])
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(recorder, "subprocess", fake_subprocess(Proc))
+    monkeypatch.setattr(streams, "resolve", lambda url, client=None: url)
+    monkeypatch.setattr(recorder, "blank", lambda p, seconds=8: False)
+    monkeypatch.setattr(
+        recorder.media, "choppy_minutes", lambda p: ([0], 1) if p.read_text() in broken else ([], 1)
+    )
+    streams = [
+        {"id": i, "source_id": 1, "name": n, "provider": "p", "stream_url": f"http://p/{i}.ts"}
+        for i, n in ((1, "AL: CUFO"), (2, "GOLD: CUFO"))
+    ]
+    cap = recorder.Capture(settings, "cufo", lambda: streams, lambda sid, me: True)
+
+    def run(start, minutes):
+        for m in range(minutes):
+            now = start + 60 * m
+            cap.poll(now)
+            if cap.proc is not None:
+                (cap.dir / f"{now}.ts").write_text(playing[-1])
+        return start + 60 * minutes
+
+    t = run(T0, 3)
+    assert playing == ["http://p/1.ts"]  # one broken minute may pass
+    t = run(t, 3)
+    assert playing == ["http://p/1.ts", "http://p/2.ts"]
+    t = run(t, 20)
+    assert len(playing) == 2 and cap.error == ""  # the other feed is fine: stay
+    broken.add("http://p/2.ts")
+    t = run(t, 5)
+    assert playing[2:] == ["http://p/1.ts"]  # tried long ago, so worth another go
+    t = run(t, 7)
+    assert len(playing) <= 4 and cap.proc is not None  # both broken: no hopping every minute
+    assert recorder.CHOPPY in cap.error
+    n = len(playing)
+    run(t, 12)
+    assert n < len(playing) <= n + 3

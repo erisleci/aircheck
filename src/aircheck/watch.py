@@ -41,6 +41,7 @@ import httpx
 import numpy as np
 
 from . import jobs, openai_auth, recorder, streams
+from .channels import same_channel
 from .config import Settings
 from .ingest import safe_name, sidecar_path
 from .matcher import Matcher, Query
@@ -1925,6 +1926,7 @@ def watch_sheets_dir(settings: Settings, watch_id: int) -> Path:
 # plays. Serving the finished ones as a sliding live playlist lets a browser watch the
 # channel a minute or two behind, without opening a second connection to the source.
 
+ALTERNATES_S = 6 * 3600  # how long a list of a channel's other feeds is good for
 LIVE_WINDOW = 5  # finished segments in the live playlist
 LIVE_PTS_GAP_S = 2.0  # MPEG-TS timestamp jump that marks a capture restart / discontinuity
 LIVE_WALL_MAX_DRIFT_S = 90  # wall-clock jump that marks a restart even if PTS happens to align
@@ -2372,6 +2374,45 @@ def check_continuity(
     return probe
 
 
+def other_feeds(conn: sqlite3.Connection, watch_id: int) -> list[dict]:
+    """The watched channel's other feeds: on its own provider, and on providers kept for
+    watching that watch nothing now (the rest are left to recordings)."""
+    w = conn.execute(
+        "SELECT * FROM stream_watches WHERE id = ? AND enabled = 1", (watch_id,)
+    ).fetchone()
+    if w is None:
+        return []
+    out = []
+    for src in conn.execute(
+        """SELECT * FROM iptv_sources
+           WHERE enabled = 1 AND (id = :own OR (watch_only = 1 AND id NOT IN
+                 (SELECT source_id FROM stream_watches WHERE enabled = 1)))
+           ORDER BY id = :own DESC, priority""",
+        {"own": w["source_id"]},
+    ).fetchall():
+        try:
+            found = streams.search_live_streams(src, "", limit=10**6)
+        except Exception as e:  # noqa: BLE001
+            log.warning("watch %s: no channel list from %s: %s", w["stream_name"], src["name"], e)
+            continue
+        out += [
+            {
+                "id": f"{src['id']}:{s.url}",
+                "source_id": src["id"],
+                "name": s.name,
+                "stream_url": s.url,
+                "provider": src["name"],
+                "provider_url": src["m3u_url"],
+                "provider_backups": src["backup_urls"],
+            }
+            for s in found
+            if s.url != w["stream_url"] and same_channel(w["stream_name"], s.name, s.group)
+        ]
+    log.info("watch %s: other feeds: %s", w["stream_name"],
+             ", ".join(f"{s['name']} ({s['provider']})" for s in out) or "none")  # fmt: skip
+    return out
+
+
 class Watcher(threading.Thread):
     """Continuously streams every enabled `stream_watches` row and runs periodic vision
     probes to detect and optionally record movies."""
@@ -2405,6 +2446,9 @@ class Watcher(threading.Thread):
         self.exporting: dict[int, tuple[int, Future]] = {}
         self._export_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="watch-export")
         self._export_failed: dict[int, tuple[int, float]] = {}  # airing -> tries, retry at
+        # Other feeds of a channel whose own breaks up, by watch: (looked up at, feeds).
+        self.alternates: dict[int, tuple[float, list[dict]]] = {}
+        self._feed_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="watch-feeds")
         self.stop_event = threading.Event()
 
     def trigger_probe(self, watch_id: int) -> None:
@@ -2433,6 +2477,7 @@ class Watcher(threading.Thread):
                 c.stop()
             self._pool.shutdown(wait=False)
             self._export_pool.shutdown(wait=False, cancel_futures=True)
+            self._feed_pool.shutdown(wait=False, cancel_futures=True)
             conn.close()
 
     def _slot_checker(self, conn: sqlite3.Connection) -> Callable[[int, recorder.Capture], bool]:
@@ -2449,6 +2494,20 @@ class Watcher(threading.Thread):
             return used < row["max_connections"]
 
         return has_slot
+
+    def _find_alternates(self, watch_id: int) -> None:
+        conn = self._connect()
+        try:
+            self.alternates[watch_id] = (time.time(), other_feeds(conn, watch_id))
+        except Exception:  # noqa: BLE001
+            log.exception("watch #%d: looking for other feeds failed", watch_id)
+        finally:
+            conn.close()
+
+    def _watch_streams(self, conn: sqlite3.Connection, watch_id: int) -> list[dict]:
+        """The watched stream, then the channel's other feeds once they were needed."""
+        own = self._watch_stream_row(conn, watch_id)
+        return own + self.alternates.get(watch_id, (0.0, []))[1] if own else []
 
     @staticmethod
     def _watch_stream_row(conn: sqlite3.Connection, watch_id: int) -> list[dict]:
@@ -2473,6 +2532,7 @@ class Watcher(threading.Thread):
         for wid in list(self.captures):
             if wid not in active_ids:
                 self.captures.pop(wid).stop()
+                self.alternates.pop(wid, None)
                 self.started_at.pop(wid, None)
                 self._save_requested(conn, wid)
                 with conn:
@@ -2497,7 +2557,7 @@ class Watcher(threading.Thread):
                 cap = recorder.Capture(
                     self.s,
                     f"watch-{wid}",
-                    lambda wid=wid: self._watch_stream_row(conn, wid),
+                    lambda wid=wid: self._watch_streams(conn, wid),
                     self._slot_checker(conn),
                     folder=seg_dir,
                     label=f"watch:{w['stream_name']}",
@@ -2505,6 +2565,9 @@ class Watcher(threading.Thread):
                 self.captures[wid] = cap
                 self.started_at[wid] = int(now)
             cap.poll(now)
+            if cap.choppy_run and now - self.alternates.get(wid, (0.0, []))[0] > ALTERNATES_S:
+                self.alternates[wid] = (now, [])  # one look-up at a time
+                self._feed_pool.submit(self._find_alternates, wid)
             status = (
                 "streaming"
                 if (cap.proc is not None and cap.played)
