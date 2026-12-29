@@ -57,6 +57,7 @@ SEGMENT_S = 60
 KEEP_SEGMENTS_S = 2 * 86400  # a finished recording's segments are kept this long
 RETRIES_PER_STREAM = 3  # for a stream that played for a while, then dropped
 HARD_FAIL_S = 30  # dying sooner than this means the stream is broken: try the next
+HEALTHY_RUN_S = 120  # a stream that played this long was fine: old failures are forgiven
 STALL_S = 90  # no new bytes for this long: the stream is dead even if ffmpeg isn't
 
 
@@ -768,6 +769,8 @@ class Capture:
                 f"{st['name']} ({st['provider']}): ffmpeg exited with {code} after {ran:.0f} s",
                 hard=ran < HARD_FAIL_S or not self.played,
             )
+            if self.played and ran > HEALTHY_RUN_S and self.fails == 1:
+                self._launch(now)  # it dropped after a healthy run: every second counts
             return
         bad = self._placeholder_segment()
         if bad is not None:
@@ -781,7 +784,7 @@ class Capture:
         if b != self.last_bytes:
             self.last_bytes, self.last_growth = b, now
             self.played = True
-            if now - self.started > 120:  # it has been running fine: forgive old failures
+            if now - self.started > HEALTHY_RUN_S:  # it has been running fine: forgive old failures
                 self.fails = 0
                 self.error = ""
         elif now - self.last_growth > STALL_S:
@@ -856,20 +859,27 @@ def blank(path: Path, seconds: float = 10) -> bool:
     """Is this video black with silent audio? Some feeds send a low-bitrate black/silent
     placeholder when a channel is down or a tuner limit is hit (e.g. luma 16, -91 dB),
     so bytes arriving doesn't guarantee a live picture."""
-    try:
+
+
+    def run(*args: str) -> str:
         p = subprocess.run(
             [FFMPEG, "-nostdin", "-hide_banner", "-t", str(seconds), "-i", str(path),
-             "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
-             "-af", "volumedetect", "-f", "null", "-"],
+             *args, "-f", "null", "-"],
             capture_output=True, text=True, timeout=60,
         )  # fmt: skip
+        return p.stdout + p.stderr
+
+    # The sound first: it costs a fiftieth of the picture, and a channel that is on is
+    # almost never silent. This runs on every segment of every channel, all day.
+    try:
+        vol = re.search(r"mean_volume: (-?[\d.]+) dB", run("-vn", "-af", "volumedetect"))
+        if vol is not None and float(vol.group(1)) > -70:
+            return False
+        out = run("-an", "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-")
     except (subprocess.SubprocessError, OSError):
         return False
-    lumas = [float(x) for x in re.findall(r"YAVG=([\d.]+)", p.stdout + p.stderr)]
-    vol = re.search(r"mean_volume: (-?[\d.]+) dB", p.stderr)
-    dark = bool(lumas) and sum(v <= 18 for v in lumas) / len(lumas) >= 0.95
-    silent = vol is None or float(vol.group(1)) <= -70
-    return dark and silent
+    lumas = [float(x) for x in re.findall(r"YAVG=([\d.]+)", out)]
+    return bool(lumas) and sum(v <= 18 for v in lumas) / len(lumas) >= 0.95
 
 
 class TestRun:
@@ -927,6 +937,9 @@ class TestRun:
         self.source_id = None
 
 
+FINISH_RETRY_S = 300
+
+
 class Recorder(threading.Thread):
     def __init__(
         self,
@@ -941,6 +954,8 @@ class Recorder(threading.Thread):
         self.captures: dict[str, Capture] = {}
         self.backups: dict[str, Capture] = {}  # channel -> a second capture, another provider
         self.tests: dict[int, TestRun] = {}
+        self.last_error: dict[str, str] = {}  # channel -> why its last capture had trouble
+        self.finish_after: dict[int, float] = {}  # recording -> when to try joining it again
         self.stop_event = threading.Event()
 
     def run(self) -> None:
@@ -969,9 +984,10 @@ class Recorder(threading.Thread):
                WHERE r.status IN ('scheduled', 'recording') ORDER BY r.rec_start"""
         ).fetchall()
         want: dict[str, int] = {}  # channel -> oldest film year among its open recordings
+        ended = []
         for r in recs:
             if now >= r["rec_end"]:
-                self.finish(conn, r)
+                ended.append(r)
             elif now >= r["rec_start"]:
                 year = r["t_year"] or 9999
                 want[r["channel"]] = min(want.get(r["channel"], 9999), year)
@@ -985,7 +1001,9 @@ class Recorder(threading.Thread):
 
         for ch in list(self.captures):
             if ch not in want:
-                self.captures.pop(ch).stop()
+                cap = self.captures.pop(ch)
+                cap.stop()
+                self.last_error[ch] = cap.error
                 log.info("capture %s: stopped", ch)
         for ch in list(self.backups):
             if ch not in want:
@@ -1020,6 +1038,18 @@ class Recorder(threading.Thread):
         self._start_backups(conn, want)
         for b in list(self.backups.values()):
             b.poll(now)
+
+        # Joining takes a minute, and can fail (a full disk): after the captures, and one
+        # that fails is tried again later without holding up the others.
+        for r in ended:
+            if now < self.finish_after.get(r["id"], 0):
+                continue
+            try:
+                self.finish(conn, r)
+                self.finish_after.pop(r["id"], None)
+            except Exception:  # noqa: BLE001
+                log.exception("recording %s: joining failed, trying again later", r["id"])
+                self.finish_after[r["id"]] = now + FINISH_RETRY_S
 
         self.run_tests(conn, now)
         self.cleanup(conn, now)
@@ -1294,10 +1324,11 @@ class Recorder(threading.Thread):
         if not segs:
             why = "nothing was recorded"
             cap = self.captures.get(p["channel"])
+            error = cap.error if cap else self.last_error.get(p["channel"])
             if r["status"] == "scheduled":
                 why = "the app wasn't running during the slot"
-            elif cap and cap.error:
-                why += f": {cap.error}"
+            elif error:
+                why += f": {error}"
             elif r["note"]:
                 why += f": {r['note']}"
             with conn:
@@ -1430,7 +1461,11 @@ def join_segments(segs: list[Part], out: Path) -> int:
     hand out a different feed on a reconnect (AAC at 1046x576 one time, MP2 at
     720x576 the next), so one capture isn't always one format. Fill parts, and whole
     segments in another format, are re-encoded to it first; one that can't be is
-    left out. Returns how many whole segments had to be re-encoded."""
+    left out. Returns how many whole segments had to be re-encoded.
+
+    ffmpeg stops at the first file it can't open and still reports success, so the
+    result's length is checked: a short one is joined again without the files that
+    can't be read, and byte by byte if that is short too."""
     formats: dict[Path, dict | None] = {}
     for x in segs:
         if x.path not in formats:
@@ -1466,6 +1501,34 @@ def join_segments(segs: list[Part], out: Path) -> int:
             converted += 1
         if like and fill_clip(x, like, clip):
             parts.append(clip)
+    try:
+        lengths = {p: segment_length(p) for p in dict.fromkeys(parts)}
+        # A jump in a segment's timestamps can make it look hours long: capped.
+        want = sum(min(lengths[p] or 0, SEGMENT_S + 30) for p in parts)
+        readable = [p for p in parts if lengths[p] is not None]
+        if not (_concat(parts, out, want) or (
+            readable and len(readable) < len(parts) and _concat(readable, out, want)
+        )):  # fmt: skip
+            log.warning("joining %s byte by byte instead", out.name)
+            with open(out, "wb") as f:
+                for p in parts:
+                    try:
+                        with open(p, "rb") as src:
+                            shutil.copyfileobj(src, f)
+                    except FileNotFoundError:
+                        log.warning("joining %s: %s is gone", out.name, p.name)
+    finally:
+        for clip in temps:
+            clip.unlink(missing_ok=True)
+    return converted
+
+
+JOIN_SLACK_S = 30  # a join may come out this much shorter than its parts (or 1% of them)
+
+
+def _concat(parts: list[Path], out: Path, want: float) -> bool:
+    """Join by stream copy with ffmpeg's concat demuxer. False when it failed, or came out
+    shorter than the `want` seconds its parts hold."""
     lst = out.with_suffix(".txt")
     lst.write_text("".join(f"file '{p}'\n" for p in parts), "utf-8")
     try:
@@ -1476,13 +1539,12 @@ def join_segments(segs: list[Part], out: Path) -> int:
             check=True, capture_output=True, timeout=3600,
         )  # fmt: skip
     except (subprocess.SubprocessError, OSError) as e:
-        log.warning("concat of %s failed (%s), joining bytes instead", out.name, e)
-        with open(out, "wb") as f:
-            for p in parts:
-                with open(p, "rb") as src:
-                    shutil.copyfileobj(src, f)
+        log.warning("concat of %s failed: %s", out.name, e)
+        return False
     finally:
         lst.unlink(missing_ok=True)
-        for clip in temps:
-            clip.unlink(missing_ok=True)
-    return converted
+    got = segment_length(out) or 0
+    if got < want - max(JOIN_SLACK_S, want * 0.01):
+        log.warning("concat of %s holds %.0f s of %.0f s", out.name, got, want)
+        return False
+    return True

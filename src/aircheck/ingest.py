@@ -304,9 +304,11 @@ class Ingester:
         display = self._display_title(title_row, hints)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = _remux(src, dest, p, display, audio_lang)
+        _check_remux(tmp, p)
         # Only once the new file exists: the old copy and the new one share a path.
         if trash_old is not None:
             self._trash_copy(trash_old)
+        self._make_way(dest, src)
         tmp.replace(dest)
 
         # 5. nfo
@@ -612,8 +614,10 @@ class Ingester:
         )
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = _remux(src, dest, p, display, audio_lang)
+        _check_remux(tmp, p)
         if trash_old is not None:
             self._trash_copy(trash_old)
+        self._make_way(dest, src)
         tmp.replace(dest)
 
         with self.conn:
@@ -971,6 +975,12 @@ class Ingester:
         log.info("deleted copy %s (%s) by hand", copy_id, path.name)
         return moved
 
+    def _make_way(self, dest: Path, src: Path) -> None:
+        """A file at `dest` the catalog doesn't know goes to trash, not under the new one."""
+        if dest.exists() and dest != src:
+            log.warning("%s was there but not in the catalog: moved to %s",
+                        dest, self._to_trash(dest))  # fmt: skip
+
     def _trash_copy(self, old: sqlite3.Row) -> None:
         old_path = Path(old["path"])
         self._to_trash(old_path)
@@ -1155,6 +1165,26 @@ def _remux(src: Path, dest: Path, p: media.Probe, title: str, audio_lang: str | 
         tmp.unlink(missing_ok=True)
         raise IngestError(f"ffmpeg remux failed: {r.stderr.strip()[-500:]}")
     return tmp
+
+
+def _check_remux(tmp: Path, p: media.Probe) -> None:
+    """Refuse a remux that isn't all of its source, which is deleted right after. ffmpeg
+    reports success on a file that breaks off early, whatever length its header claims."""
+    try:
+        got = media.probe(tmp)
+    except media.ProbeError as e:
+        tmp.unlink(missing_ok=True)
+        raise IngestError(f"the remuxed file can't be read, so the source stays: {e}") from e
+    wrong = []
+    if got.duration_s <= 0 or got.duration_s < p.duration_s - max(5.0, p.duration_s * 0.02):
+        wrong.append(f"{got.duration_s:.0f} s of the source's {p.duration_s:.0f} s")
+    if p.has_video and not got.has_video:
+        wrong.append("no video")
+    if len(got.audio) < len(p.audio):
+        wrong.append(f"{len(got.audio)} of {len(p.audio)} audio streams")
+    if wrong:
+        tmp.unlink(missing_ok=True)
+        raise IngestError(f"the remuxed file has only {', '.join(wrong)}; the source stays")
 
 
 MAX_BROKEN_FRAMES = 500  # more than this and the stream isn't AAC in ADTS at all

@@ -599,6 +599,93 @@ def test_blank_spots_the_providers_stand_in_picture(tmp_path):
     assert not blank(tmp_path / "real.ts")
 
 
+def test_blank_needs_both_dark_and_silent(tmp_path, monkeypatch):
+    import subprocess
+
+    from aircheck import recorder
+
+    def clip(name, video, audio):
+        cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", video]
+        if audio:
+            cmd += ["-f", "lavfi", "-i", audio, "-c:a", "aac"]
+        subprocess.run([*cmd, "-t", "2", "-c:v", "libx264", str(tmp_path / name)], check=True)
+        return tmp_path / name
+
+    black, bars = "color=c=black:s=320x240:r=25", "testsrc=s=320x240:r=25"
+    assert not recorder.blank(clip("dark-scene.ts", black, "sine=f=440:r=48000"))
+    assert not recorder.blank(clip("silent-scene.ts", bars, "anullsrc=r=48000:cl=stereo"))
+    assert recorder.blank(clip("no-sound.ts", black, None))
+    assert not recorder.blank(tmp_path / "missing.ts")
+
+    # a channel that is heard is settled without decoding its picture
+    real, calls = subprocess.run, []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: calls.append(cmd) or real(cmd, **k))
+    assert not recorder.blank(tmp_path / "dark-scene.ts")
+    assert len(calls) == 1 and "-vn" in calls[0]
+
+
+@pytest.mark.parametrize("broken", ["missing", "empty", "junk"])
+def test_join_goes_past_a_segment_that_cannot_be_read(tmp_path, monkeypatch, broken):
+    """ffmpeg stops at such a file and reports success: the rest of the film was lost."""
+    from aircheck import recorder
+
+    monkeypatch.setattr(recorder, "JOIN_SLACK_S", 1)
+    parts = []
+    for i in range(3):
+        p = tmp_path / f"{T0 + 60 * i}.ts"
+        if i != 1:
+            make_clip(p, black=False)
+        elif broken != "missing":
+            p.write_bytes(b"" if broken == "empty" else b"junk" * 500)
+        parts.append(recorder.Part(T0 + 60 * i, p))
+    out = tmp_path / "joined.ts"
+    assert recorder.join_segments(parts, out) == 0
+    assert recorder.segment_length(out) == pytest.approx(6, abs=0.5)
+    assert sorted(p.name for p in tmp_path.glob("joined*")) == ["joined.ts"]
+
+
+def test_join_that_fails_does_not_hold_up_the_captures(conn, settings, fake_ffmpeg, monkeypatch):
+    two_films_at_once(conn, settings, [("a", 1), ("b", 1)])
+    rec = Recorder(settings, lambda: conn)
+    with conn:  # Mbreti Luan is over, Shrek is on
+        conn.execute(
+            "UPDATE recordings SET rec_end = ?, status = 'recording' WHERE programme_id IN"
+            " (SELECT id FROM epg_programmes WHERE channel = 'cufo')",
+            (T0 - 1,),
+        )
+    tries = []
+
+    def finish(conn, r):
+        tries.append(r["id"])
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(rec, "finish", finish)
+    rec.tick(conn, T0)
+    assert rec.captures["bang-bang"].proc is not None
+    rec.tick(conn, T0 + 5)
+    assert len(tries) == 1  # not every five seconds
+    rec.tick(conn, T0 + 301)
+    assert len(tries) == 2
+
+
+def test_a_stream_that_drops_after_a_healthy_run_is_reopened_at_once(
+    conn, settings, fake_ffmpeg, monkeypatch
+):
+    two_films_at_once(conn, settings, [("a", 1)])
+    only_cufo(conn)
+    rec = Recorder(settings, lambda: conn)
+    rec.tick(conn, T0)
+    rec.captures["cufo"].played = True
+    fake_ffmpeg.started[-1].code = 0
+    rec.tick(conn, T0 + 600)
+    assert len(fake_ffmpeg.started) == 2 and rec.captures["cufo"].proc is not None
+    # dropped again right away: this time it waits
+    rec.captures["cufo"].played = True
+    fake_ffmpeg.started[-1].code = 0
+    rec.tick(conn, T0 + 640)
+    assert len(fake_ffmpeg.started) == 2
+
+
 def test_join_drops_the_stand_in_a_provider_sent_as_a_file(tmp_path):
     from aircheck.recorder import drop_stand_ins
 

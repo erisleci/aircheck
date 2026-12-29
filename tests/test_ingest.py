@@ -509,6 +509,29 @@ def test_remux_drops_a_broken_aac_frame(tmp_path):
     assert got.audio and got.duration_s == pytest.approx(probe.duration_s, abs=0.2)
 
 
+def test_source_stays_when_the_remux_is_short(env, tmp_path):
+    """A download cut short still claims its full length in its header; ffmpeg copies
+    what is there and reports success."""
+    s, conn, build, _ = env
+    d = make_clip(tmp_path / "whole.mkv", seconds=30).read_bytes()
+    src = inbox(s) / "film.mkv"
+    src.write_bytes(d[: len(d) // 3])
+    with pytest.raises(IngestError, match="the source stays"):
+        build().ingest(src)
+    assert src.is_file()
+    assert not list(s.media_root.rglob("*.mkv"))
+    assert conn.execute("SELECT count(*) FROM copies").fetchone()[0] == 0
+
+
+def test_a_file_the_catalog_does_not_know_goes_to_trash(env, tmp_path):
+    s, conn, build, _ = env
+    dest = s.media_root / "movies" / "x.mkv"
+    dest.write_bytes(b"put here by hand")
+    build()._make_way(dest, tmp_path / "src.mkv")
+    assert not dest.exists()
+    assert [p.read_bytes() for p in (s.media_root / "trash").iterdir()] == [b"put here by hand"]
+
+
 def test_broken_adts_finds_nothing_in_a_clean_recording(tmp_path):
     from aircheck.ingest import _broken_adts
 

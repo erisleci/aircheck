@@ -1736,6 +1736,14 @@ def export_airing(
     if not found:
         return None
     parts = [recorder.Part(s, p) for s, p in found]
+    # What the stream lost: joined, the file has no hole to see, so ingest is told.
+    first = min(start_ts, found[0][0])
+    ended = airing["ended_at"] or airing["last_seen_at"]
+    _, gaps = recorder.coverage(
+        [s for s, _ in found], first, ended,
+        [recorder.segment_length(p) or 0.0 for _, p in found], recorder.MIN_FILL_S,
+    )  # fmt: skip
+    gaps = [(max(a, airing["started_at"]), b) for a, b in gaps if b > airing["started_at"]]
     out_dir = settings.recordings_dir / f"watch-{airing['id']}"
     out_dir.mkdir(parents=True, exist_ok=True)
     when = time.strftime("%Y-%m-%d %H%M", time.localtime(airing["started_at"]))
@@ -1750,7 +1758,7 @@ def export_airing(
         if airing["title_id"]
         else None
     )
-    duration_s = max(0, (airing["ended_at"] or airing["last_seen_at"]) - airing["started_at"])
+    duration_s = max(0, ended - airing["started_at"])
     sidecar = {
         "title_sq": (t["title_sq"] if t else None),
         "title_en": (t["title_en"] if t else None) or airing["detected_title"],
@@ -1761,6 +1769,9 @@ def export_airing(
         "source_ref": f"watch:{watch['channel_key']}:{airing['started_at']}",
         "expected_duration_s": duration_s,
         "check_language": True,
+        "recording_gaps": recorder.lost_notes(
+            [(int(a), int(b)) for a, b in gaps], first, airing["started_at"], ended
+        ),
     }
     sidecar_path(out).write_text(json.dumps(sidecar, ensure_ascii=False, indent=1), "utf-8")
 
@@ -1769,6 +1780,9 @@ def export_airing(
         note += f"; dropped {dropped} stand-in segment{'s' if dropped > 1 else ''}"
     if converted:
         note += f"; re-encoded {converted} segment{'s' if converted > 1 else ''}"
+    if gaps:
+        lost = sum(b - a for a, b in gaps)
+        note += f"; {len(gaps)} gap{'s' if len(gaps) > 1 else ''} ({lost:.0f} s lost)"
     with conn:
         conn.execute(
             "UPDATE watch_airings SET status = 'recorded', output_path = ?, note = ? WHERE id = ?",
