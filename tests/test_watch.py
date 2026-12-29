@@ -170,6 +170,15 @@ def test_build_contact_sheet_from_real_ts(tmp_path: Path):
     assert info["width"] <= 1024 and info["height"] <= 512
 
 
+def _save_due(conn, s, now: int, exporter) -> None:
+    """What the watcher does with the films that are certainly over by `now`."""
+    for a in watch.due_exports(conn, now):
+        w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (a["watch_id"],)).fetchone()
+        watch.finalize_airing(
+            conn, s, w, a, ended_at=a["ended_at"], next_ts=now, exporter=exporter
+        )
+
+
 def test_state_machine_hysteresis_ad_breaks_and_export(tmp_path: Path):
     s = _make_settings(tmp_path)
     conn = db.connect(s.db_path)
@@ -205,53 +214,53 @@ def test_state_machine_hysteresis_ad_breaks_and_export(tmp_path: Path):
     )
     cur = watch.apply_probe(
         conn, s, w(), mid_probe, seg_ts=t0 + 60, seg_end_ts=t0 + 120, now=t0 + 120,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     assert cur is not None and cur["joined_mid"] == 1
 
     watch.apply_probe(
         conn, s, w(), mid_probe, seg_ts=t0 + 3600, seg_end_ts=t0 + 3660, now=t0 + 3660,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     promo = watch.ProbeResult(kind="promo", confidence="high", reasoning="channel ident")
     watch.apply_probe(
         conn, s, w(), promo, seg_ts=t0 + 3900, seg_end_ts=t0 + 3960, now=t0 + 3960,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     toy = watch.ProbeResult(
         kind="movie", title="Toy Story", year=1995, tmdb_id=862, confidence="high", wanted=True
     )
     cur = watch.apply_probe(
         conn, s, w(), toy, seg_ts=t0 + 4200, seg_end_ts=t0 + 4260, now=t0 + 4260,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     assert cur is not None and cur["detected_title"] == "Toy Story" and cur["joined_mid"] == 0
     assert exported == []
 
     watch.apply_probe(
         conn, s, w(), toy, seg_ts=t0 + 5000, seg_end_ts=t0 + 5060, now=t0 + 5060,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     cur = watch.apply_probe(
         conn, s, w(), promo, seg_ts=t0 + 5300, seg_end_ts=t0 + 5360, now=t0 + 5360,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     assert cur is not None and cur["detected_title"] == "Toy Story"
     watch.apply_probe(
         conn, s, w(), toy, seg_ts=t0 + 6000, seg_end_ts=t0 + 6060, now=t0 + 6060,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     fluke = watch.ProbeResult(
         kind="movie", title="Cars", year=2006, tmdb_id=920, confidence="medium", wanted=True
     )
     cur = watch.apply_probe(
         conn, s, w(), fluke, seg_ts=t0 + 6600, seg_end_ts=t0 + 6660, now=t0 + 6660,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     assert cur is not None and cur["detected_title"] == "Toy Story"
     watch.apply_probe(
         conn, s, w(), toy, seg_ts=t0 + 8500, seg_end_ts=t0 + 8560, now=t0 + 8560,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
 
     shrek = watch.ProbeResult(
@@ -260,16 +269,22 @@ def test_state_machine_hysteresis_ad_breaks_and_export(tmp_path: Path):
     )
     watch.apply_probe(
         conn, s, w(), shrek, seg_ts=t0 + 8800, seg_end_ts=t0 + 8860, now=t0 + 8860,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     assert exported == []
     cur = watch.apply_probe(
         conn, s, w(), shrek, seg_ts=t0 + 9100, seg_end_ts=t0 + 9160, now=t0 + 9160,
-        watch_started_at=t0, exporter=fake_export,
+        watch_started_at=t0,
     )
     assert cur is not None and cur["detected_title"] == "Shrek"
-    assert len(exported) == 1
-    assert exported[0][0] == "Toy Story"
+    # Saved once it can no longer turn out to be still on.
+    assert exported == []
+    end = conn.execute("SELECT * FROM watch_airings WHERE ended_at IS NOT NULL").fetchall()[-1]
+    assert watch.is_ending(end)
+    _save_due(conn, s, end["ended_at"] + watch.EXPORT_AFTER_S - 60, fake_export)
+    assert exported == []
+    _save_due(conn, s, end["ended_at"] + watch.EXPORT_AFTER_S, fake_export)
+    assert [e[0] for e in exported] == ["Toy Story"]
     conn.close()
 
 
@@ -1322,9 +1337,8 @@ def _saving(tmp_path: Path):
             kind="movie", title=title, tmdb_id=tmdb, confidence="high", is_credits=card,
             wanted=False, wanted_reason="not animated", title_id=tid if tmdb == 411 else None,
         )  # fmt: skip
-        return watch.apply_probe(
-            conn, s, row(), p, seg_ts=ts, seg_end_ts=ts + 60, now=ts + 60, exporter=export
-        )
+        _save_due(conn, s, ts, export)
+        return watch.apply_probe(conn, s, row(), p, seg_ts=ts, seg_end_ts=ts + 60, now=ts + 60)
 
     probe("Space Chimps", 11802, 10_000)
     probe("Space Chimps", 11802, 12_000)
@@ -1339,6 +1353,10 @@ def test_save_on_air_waits_for_the_end_and_keeps_the_whole_film(tmp_path: Path):
     assert spans == []  # nothing exported while it's on
     probe("Narnia", 411, 20_000)
     probe("Finding Dory", 127380, 21_000, card=True)
+    a = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (air["id"],)).fetchone()
+    assert watch.is_ending(a) and spans == []
+    assert watch.request_save(conn, row(), a) is True  # it may still come back
+    probe("Finding Dory", 127380, 24_000)
     a = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (air["id"],)).fetchone()
     assert a["status"] == "recorded"  # not wanted by the rule, but asked for
     start, end = spans[0]
@@ -1463,11 +1481,11 @@ def _split_watch(tmp_path: Path):
     def probe(minute: int, kind: str = "unknown", title: str | None = None, **kw):
         ts = 1_700_000_000 + minute * 60
         kw.setdefault("confidence", "high" if title else "low")
+        _save_due(conn, s, ts, exporter)
         w = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
         p = watch.ProbeResult(kind=kind, title=title, **kw)
         return watch.apply_probe(
-            conn, s, w, p, seg_ts=ts, seg_end_ts=ts + 120, now=ts + 140,
-            exporter=exporter, notify=lambda _: True,
+            conn, s, w, p, seg_ts=ts, seg_end_ts=ts + 120, now=ts + 140, notify=lambda _: True
         )
 
     return conn, probe, saved
@@ -1496,6 +1514,7 @@ def test_film_recognised_late_is_not_too_short(
         probe(m, **{**CAROL, "wanted": wanted})
     probe(63, "episode", "Spirit Riding Free")
     probe(66, "episode", "Spirit Riding Free")
+    probe(120, "episode", "Spirit Riding Free")
     row = conn.execute("SELECT * FROM watch_airings").fetchone()
     assert row["ended_at"] - row["started_at"] < watch.MIN_MOVIE_S
     assert row["status"] == expected
@@ -1516,11 +1535,185 @@ def test_misread_in_the_middle_does_not_split_a_film(tmp_path: Path):
     probe(60, **CAROL)
     probe(70, "episode", "Tom and Jerry")
     probe(73, "episode", "Tom and Jerry")
+    assert saved == []
+    probe(120, "episode", "Tom and Jerry")
     assert saved == ["A Christmas Carol"]
     rows = conn.execute("SELECT * FROM watch_airings ORDER BY id").fetchall()
     assert [r["status"] for r in rows] == ["recorded", "skipped"]
     assert rows[1]["note"] == "misread: A Christmas Carol was still on"
     conn.close()
+
+
+def test_film_that_seemed_over_is_reopened_and_saved_whole(tmp_path: Path):
+    conn, probe, saved = _split_watch(tmp_path)
+    probe(0, "episode", "Tom and Jerry")
+    for m in (10, 15, 40, 58):
+        probe(m, **CAROL)
+    # Past 45 min two readings of a programme that isn't on used to save half a film.
+    probe(63, "episode", "Spirit Riding Free")
+    probe(66, "episode", "Spirit Riding Free")
+    assert watch.is_ending(conn.execute("SELECT * FROM watch_airings").fetchone())
+    cur = probe(80, **CAROL)
+    assert cur["status"] == "watching" and cur["ended_at"] is None and saved == []
+    probe(100, **CAROL)
+    for m in (108, 111, 170):
+        probe(m, "episode", "Tom and Jerry")
+    assert saved == ["A Christmas Carol"]
+    (row,) = conn.execute("SELECT * FROM watch_airings").fetchall()
+    assert row["ended_at"] - row["started_at"] > 90 * 60
+    conn.close()
+
+
+def test_no_reopening_past_a_film_of_its_own(tmp_path: Path):
+    conn, probe, _ = _split_watch(tmp_path)
+    for m in (0, 5, 30, 50):
+        probe(m, **CAROL)
+    probe(55, **KLAUS)
+    probe(58, **KLAUS)
+    with conn:  # Save was pressed on it
+        conn.execute("UPDATE watch_airings SET keep_requested = 1 WHERE detected_title = 'Klaus'")
+    probe(80, **CAROL)
+    probe(83, **CAROL)
+    rows = conn.execute("SELECT * FROM watch_airings ORDER BY id").fetchall()
+    assert [r["detected_title"] for r in rows] == [CAROL["title"], KLAUS["title"], CAROL["title"]]
+    assert watch.is_ending(rows[0]) and watch.is_ending(rows[1])
+    conn.close()
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_series_name_does_not_end_a_film_being_saved(tmp_path: Path, kept: bool):
+    conn, probe, saved = _split_watch(tmp_path)
+    daltons = {
+        "kind": "movie", "title": "Lucky Luke: The Ballad of the Daltons", "tmdb_id": 3,
+        "wanted": False,
+    }  # fmt: skip
+    probe(0, **daltons)
+    probe(5, **daltons)
+    with conn:
+        conn.execute("UPDATE watch_airings SET keep_requested = ?", (int(kept),))
+    for m in (18, 21, 40, 60):
+        cur = probe(m, "episode", "Lucky Luke")
+    assert (cur is not None) == kept
+    if kept:
+        assert cur["probes"] == 2  # no identification of the film
+        for m in (78, 81, 140):
+            probe(m, "episode", "Luke")  # a shorter name still, but another programme
+            probe(m + 1, "episode", "Tom and Jerry")
+        assert saved == [daltons["title"]]
+    conn.close()
+
+
+def _ended(tmp_path: Path, now: int, ago: int):
+    """A watcher and a wanted film that ended `ago` seconds before `now`."""
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+    wid = watch.create_watch(
+        conn, source_id=_add_source(conn, "p"), stream_name="Kids",
+        stream_url="http://example.invalid/1.ts",
+    )  # fmt: skip
+    end = now - ago
+    with conn:
+        aid = conn.execute(
+            """INSERT INTO watch_airings (watch_id, status, detected_title, detected_year, kind,
+                   confidence, started_at, ended_at, last_seen_at, probes, wanted)
+               VALUES (?, 'watching', 'Film', 1990, 'movie', 'high', ?, ?, ?, 5, 1)""",
+            (wid, end - 5400, end, end),
+        ).lastrowid
+    w = watch.Watcher(s, lambda: db.connect(s.db_path))
+
+    def settle():
+        for _, fut in w.exporting.values():
+            fut.exception(timeout=10)
+
+    def status():
+        return conn.execute("SELECT * FROM watch_airings WHERE id = ?", (aid,)).fetchone()
+
+    return s, conn, w, wid, settle, status
+
+
+def test_watcher_saves_an_ended_film_when_due(tmp_path: Path, monkeypatch):
+    now = 1_700_000_000
+    s, conn, w, wid, settle, status = _ended(tmp_path, now, watch.EXPORT_AFTER_S)
+    got = []
+
+    def export(c, st, wa, a):
+        with c:
+            c.execute("UPDATE watch_airings SET status = 'recorded' WHERE id = ?", (a["id"],))
+        got.append(a["id"])
+        return Path("x")
+
+    monkeypatch.setattr(watch, "export_airing", export)
+    w._export_ended(conn, now - 1)
+    assert not w.exporting
+    w.inflight[wid] = object()  # a probe that might reopen it
+    w._export_ended(conn, now)
+    assert not w.exporting
+    del w.inflight[wid]
+    w._export_ended(conn, now)
+    settle()
+    # No probe starts until the save has been taken note of.
+    row = conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+    w._force_probe.add(wid)
+    w._maybe_probe(conn, row, now)
+    assert wid in w._force_probe
+    w._export_ended(conn, now)
+    assert got == [status()["id"]] and status()["status"] == "recorded" and not w.exporting
+    conn.close()
+
+
+def test_failing_save_is_retried_then_reported(tmp_path: Path, monkeypatch):
+    now = 1_700_000_000
+    s, conn, w, wid, settle, status = _ended(tmp_path, now, watch.EXPORT_AFTER_S)
+    tries = []
+
+    def export(*_):
+        tries.append(1)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(watch, "export_airing", export)
+    for i in range(watch.EXPORT_TRIES):
+        t = now + i * (watch.EXPORT_RETRY_S + 1)
+        w._export_ended(conn, t)
+        settle()
+        w._export_ended(conn, t)
+        assert len(tries) == i + 1  # not again at once
+    assert status()["status"] == "failed" and "disk full" in status()["note"]
+    w._export_ended(conn, now + 86400)
+    assert not w.exporting
+    conn.close()
+
+
+def test_segments_of_a_film_not_saved_yet_are_kept(tmp_path: Path):
+    now = 1_700_000_000
+    s, conn, w, wid, settle, status = _ended(tmp_path, now, 600)
+    seg_dir = watch.watch_segments_dir(s, wid)
+    seg_dir.mkdir(parents=True)
+    start = status()["started_at"]
+    for ts in (start - 3 * 3600, start - watch.WIDEN_S, start):
+        (seg_dir / f"{ts}.ts").write_bytes(b"x")
+    with conn:
+        conn.execute("UPDATE stream_watches SET keep_hours = 1")
+
+    def kept():
+        row = conn.execute("SELECT * FROM stream_watches").fetchone()
+        w._cleanup(conn, row, now)
+        return len(list(seg_dir.glob("*.ts")))
+
+    assert kept() == 2
+    with conn:
+        conn.execute("UPDATE watch_airings SET status = 'recorded'")
+    assert kept() == 0
+    conn.close()
+
+
+def test_watch_page_shows_a_film_that_has_yet_to_be_saved(tmp_path: Path):
+    s, conn, w, wid, settle, status = _ended(tmp_path, int(time.time()), 600)
+    conn.close()
+    with TestClient(create_app(s)) as client:
+        assert "unless it comes back on" in client.get("/watch").text
+        r = client.post(f"/watch/{wid}/delete", follow_redirects=True)
+        assert "still being saved" in r.text
 
 
 def test_repeat_long_after_a_film_is_a_new_airing(tmp_path: Path):
