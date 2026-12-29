@@ -47,17 +47,47 @@ def same_dub(a: str | None, b: str | None) -> bool:
     return len(ca) >= 8 and fuzz.ratio(ca, cb) >= 90
 
 
-def owned(conn: sqlite3.Connection, title_id: int, dub_label: str | None = None) -> bool:
+class Shelf:
+    """What the wanted rule asks about films, read once for a whole list instead of film
+    by film. A picture of one moment: make a new one per page, never keep it."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.titles = {
+            r["id"]: r for r in conn.execute("SELECT id, kind, animated, year FROM titles")
+        }
+        self.by_hand = {r[0] for r in conn.execute("SELECT title_id FROM want_anyway")}
+        self.other_dub = {r[0] for r in conn.execute("SELECT title_id FROM want_other_dub")}
+        self.copies: dict[int, list[sqlite3.Row]] = {}
+        for r in conn.execute(f"SELECT title_id, path, dub_label FROM copies WHERE {_GOOD_COPY}"):
+            self.copies.setdefault(r["title_id"], []).append(r)
+        self._there: dict[str, bool] = {}
+
+    def on_disk(self, path: str) -> bool:
+        if path not in self._there:
+            self._there[path] = Path(path).exists()
+        return self._there[path]
+
+
+_GOOD_COPY = "health = 'ok' AND (audio_lang IS NULL OR audio_lang = 'sq')"
+
+
+def owned(
+    conn: sqlite3.Connection,
+    title_id: int,
+    dub_label: str | None = None,
+    shelf: Shelf | None = None,
+) -> bool:
     """A healthy Albanian copy that is really on disk (of this dub, when one is named)."""
-    rows = conn.execute(
-        """SELECT path, dub_label FROM copies WHERE title_id = ? AND health = 'ok'
-           AND (audio_lang IS NULL OR audio_lang = 'sq')""",
-        (title_id,),
-    ).fetchall()
+    if shelf is not None:
+        rows, on_disk = shelf.copies.get(title_id, []), shelf.on_disk
+    else:
+        rows = conn.execute(
+            f"SELECT path, dub_label FROM copies WHERE title_id = ? AND {_GOOD_COPY}", (title_id,)
+        ).fetchall()
+        on_disk = lambda path: Path(path).exists()  # noqa: E731
     want = label_key(dub_label)
     return any(
-        Path(r["path"]).exists() and (want is None or same_dub(r["dub_label"], dub_label))
-        for r in rows
+        (want is None or same_dub(r["dub_label"], dub_label)) and on_disk(r["path"]) for r in rows
     )
 
 
@@ -68,26 +98,31 @@ def why_not_wanted(
     year_cutoff: int,
     source_animated: bool = False,
     dub_label: str | None = None,
+    shelf: Shelf | None = None,
 ) -> str | None:
     """None when the film (in this dub, if named) is wanted, else the reason it isn't."""
-    t = conn.execute("SELECT * FROM titles WHERE id = ?", (title_id,)).fetchone()
+
+    def listed(table: str) -> bool:
+        if shelf is not None:
+            return title_id in (shelf.by_hand if table == "want_anyway" else shelf.other_dub)
+        q = f"SELECT 1 FROM {table} WHERE title_id = ?"
+        return conn.execute(q, (title_id,)).fetchone() is not None
+
+    if shelf is not None:
+        t = shelf.titles.get(title_id)
+    else:
+        t = conn.execute("SELECT * FROM titles WHERE id = ?", (title_id,)).fetchone()
     if t is None:
         return "unknown title"
     if t["kind"] != "movie":
         return "not a film"
-    by_hand = conn.execute(
-        "SELECT 1 FROM want_anyway WHERE title_id = ?", (title_id,)
-    ).fetchone()
-    if not by_hand:
+    if not listed("want_anyway"):
         if not (t["animated"] or source_animated):
             return "not animated"
         if t["year"] is None:
             return "no year"
         if t["year"] >= year_cutoff:
             return f"from {t['year']}"
-    other_dub = conn.execute(
-        "SELECT 1 FROM want_other_dub WHERE title_id = ?", (title_id,)
-    ).fetchone()
-    if owned(conn, title_id, dub_label) and not other_dub:
+    if not listed("want_other_dub") and owned(conn, title_id, dub_label, shelf):
         return "this dub is already owned" if label_key(dub_label) else "already owned"
     return None

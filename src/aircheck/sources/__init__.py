@@ -12,7 +12,7 @@ import sqlite3
 from types import ModuleType
 
 from .. import jobs
-from ..wanted import label_key, same_dub, why_not_wanted
+from ..wanted import Shelf, label_key, same_dub, why_not_wanted
 
 SITES: tuple[str, ...] = ()
 CATALOG_ONLY: tuple[str, ...] = ()
@@ -93,7 +93,9 @@ def _source_animated(row: sqlite3.Row) -> bool:
     return any(str(g).casefold().startswith(("animac", "animat")) for g in genres)
 
 
-def missing_items(conn: sqlite3.Connection, *, year_cutoff: int) -> list[sqlite3.Row]:
+def missing_items(
+    conn: sqlite3.Connection, *, year_cutoff: int, shelf: Shelf | None = None
+) -> list[sqlite3.Row]:
     """Catalog items with no downloadable media, for films still wanted: not owned
     in that dub, and not queued from another source. Oldest films first."""
     rows = conn.execute(
@@ -108,6 +110,7 @@ def missing_items(conn: sqlite3.Connection, *, year_cutoff: int) -> list[sqlite3
         " AND title_id IS NOT NULL"
     ):
         queued.setdefault(tid, []).append(label)
+    shelf = shelf or Shelf(conn)
     out = []
     for r in rows:
         if r["title_id"] is None:
@@ -124,6 +127,7 @@ def missing_items(conn: sqlite3.Connection, *, year_cutoff: int) -> list[sqlite3
             year_cutoff=year_cutoff,
             dub_label=r["dub_label"],
             source_animated=_source_animated(r),
+            shelf=shelf,
         )
         if reason is None:
             out.append(r)
