@@ -913,9 +913,9 @@ def find_boundary(seg_dir: Path, after_ts: int, before_ts: int) -> int:
         s, p = item
         try:
             r = subprocess.run(
-                [FFMPEG, "-nostdin", "-hide_banner", "-i", str(p),
+                [FFMPEG, "-nostdin", "-hide_banner", "-threads", "1", "-i", str(p),
                  "-vf", "blackdetect=d=0.4:pix_th=0.12", "-an", "-f", "null", "-"],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=300,
             )  # fmt: skip
         except (subprocess.SubprocessError, OSError):
             return []
@@ -928,7 +928,8 @@ def find_boundary(seg_dir: Path, after_ts: int, before_ts: int) -> int:
         return hits
 
     best: tuple[float, int] | None = None
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    # Two at a time, one thread each: a scan on every core is heard from the fans.
+    with ThreadPoolExecutor(max_workers=2) as pool:
         for hits in pool.map(scan_one, segs):
             for h in hits:
                 if best is None or h[0] > best[0]:

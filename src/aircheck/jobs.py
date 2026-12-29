@@ -114,9 +114,15 @@ def set_progress(conn: sqlite3.Connection, job_id: int | None, progress: dict) -
         conn.execute("UPDATE jobs SET progress = ? WHERE id = ?", (json.dumps(progress), job_id))
 
 
-def run_one(conn: sqlite3.Connection, handlers: dict[str, Handler]) -> bool:
-    """Run the next ready job. Returns False when there was nothing to do."""
-    job = claim(conn, list(handlers))
+def run_one(
+    conn: sqlite3.Connection,
+    handlers: dict[str, Handler],
+    held: Callable[[str], bool] | None = None,
+) -> bool:
+    """Run the next ready job, leaving the types that are `held` in the queue. Returns
+    False when there was nothing to do."""
+    types = [t for t in handlers if held is None or not held(t)]
+    job = claim(conn, types) if types else None
     if job is None:
         return False
     log.info("job %s %s attempt %s", job["id"], job["type"], job["attempts"])
@@ -149,12 +155,14 @@ class Worker(threading.Thread):
         connect: Callable[[], sqlite3.Connection],
         handlers: Callable[[sqlite3.Connection], dict[str, Handler]],
         idle_s: float = 5.0,
+        held: Callable[[str], bool] | None = None,
         name: str = "aircheck-worker",
     ):
         super().__init__(name=name, daemon=True)
         self._connect = connect
         self._handlers = handlers
         self._idle_s = idle_s
+        self._held = held
         self.stop_event = threading.Event()
 
     def run(self) -> None:
@@ -165,7 +173,7 @@ class Worker(threading.Thread):
             log.info("requeued %d interrupted jobs", n)
         while not self.stop_event.is_set():
             try:
-                if not run_one(conn, handlers):
+                if not run_one(conn, handlers, self._held):
                     self.stop_event.wait(self._idle_s)
             except Exception:  # noqa: BLE001
                 log.exception("worker loop error")

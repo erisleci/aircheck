@@ -1,3 +1,4 @@
+from datetime import time
 from pathlib import Path
 
 import pytest
@@ -22,4 +23,6 @@ def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
         media_markers=str(media / ".aircheck-media"),
         min_free_gb=0,
         workers_enabled=False,
+        quiet_start=time(0),  # none, or tests would fail at night
+        quiet_end=time(0),
     )
