@@ -2064,7 +2064,7 @@ def test_other_feeds_of_a_watched_channel(tmp_path: Path, monkeypatch):
 
 
 def test_broadcast_counts_per_channel(tmp_path: Path):
-    app = create_app(Settings(_env_file=None, appdata_root=tmp_path / "app"))
+    app = create_app(_make_settings(tmp_path))
     with TestClient(app) as client:
         conn = app.state.db
         sid = _add_source(conn, "kids")
