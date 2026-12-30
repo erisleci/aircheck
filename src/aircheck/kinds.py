@@ -25,6 +25,7 @@ import logging
 import re
 import sqlite3
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -64,10 +65,12 @@ class Hit:
     year: int | None
     animated: bool | None  # None: TMDB lists no genres for it
     exact: bool
+    named: bool = True  # False: a near miss, taken only for its year
 
 
-def _words(s: str) -> set[str]:
-    return set(normalize(s).split())
+def _words(s: str) -> Counter[str]:
+    """Counted, so a repeated word matters: "Jin Jin" is not "Jin"."""
+    return Counter(normalize(s).split())
 
 
 def _animated(r) -> bool | None:
@@ -97,7 +100,7 @@ def _best(search, query: str, year: int | None, names) -> Hit | None:
         # A near miss ("The Smurf" -> "The Smurfs") counts only on the guide's year.
         r = results[0]
         if y and r.year and abs(r.year - y) <= 1:
-            return Hit(r.tmdb_id, names(r)[0], r.year, _animated(r), False)
+            return Hit(r.tmdb_id, names(r)[0], r.year, _animated(r), False, named=False)
     return None
 
 
@@ -149,6 +152,10 @@ def decide_one(
         year,
         lambda r: [r.title, r.original_title],
     )
+    # The guide says "Serial": only a film of that name overrules it, not a near miss
+    # (TMDB answers "Jin Jin", 1992, with a Dragon Ball film of that year).
+    if guide_kind == "episode" and mv is not None and not mv.named:
+        mv = None
     # A film can't run longer than its slot: a 25-minute "Astro Boy" isn't the 2009 film.
     # (Only for short slots: a channel may trim a long film's credits.)
     if mv is not None and longest_min and longest_min < 60 and hasattr(tmdb, "movie_details"):

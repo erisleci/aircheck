@@ -1,5 +1,6 @@
 """The show tracker: every series the TV guide lists, and a Telegram note for each new
 animated show that first aired before YEAR_CUTOFF (docs/DESIGN.md, "Show tracker").
+An old series TMDB can't identify is announced too, as one to check.
 
 Series aren't recorded yet. Whether a title is a series or a film is decided once per
 title in kinds.py (TMDB's TV and movie search); its first air year and genre come from
@@ -76,6 +77,19 @@ def wanted(row: sqlite3.Row | dict, cutoff: int) -> bool:
     return bool(row["animated"]) and row["year"] is not None and row["year"] < cutoff
 
 
+def unsure(row: sqlite3.Row | dict, cutoff: int) -> bool:
+    """An old series TMDB couldn't identify, which the guide doesn't call animated. The
+    guide often leaves the genre out ("Jin Jin", 1992), so it may still be a cartoon."""
+    return (
+        bool(row["resolved"])
+        and row["tmdb_id"] is None
+        and row["title_id"] is None
+        and not row["animated"]
+        and row["year"] is not None
+        and row["year"] < cutoff
+    )
+
+
 def track(
     conn: sqlite3.Connection,
     settings: Settings,
@@ -84,8 +98,9 @@ def track(
     send: Callable[[str], bool] | None = None,
 ) -> list[sqlite3.Row]:
     """Record the guide's series, and send one Telegram message for the wanted ones not
-    announced yet (plus a correction for any announced one now known to be a film).
-    Without TMDB, the guide's year and genre decide. Returns the rows announced."""
+    announced yet and the old ones TMDB can't identify (plus a correction for any
+    announced one now known to be a film). Without TMDB, the guide's year and genre
+    decide. Returns the rows announced."""
     now = int(now or time.time())
     if send is None:
         from . import telegram
@@ -145,6 +160,17 @@ def track(
         ).fetchall()
         if wanted(r, settings.year_cutoff) and (r["resolved"] or not use_tmdb)
     ]
+    # Only while it is still to come: there's nothing to do about one that has aired.
+    if use_tmdb:
+        pending += [
+            r
+            for r in conn.execute(
+                "SELECT * FROM shows WHERE notified_at IS NULL ORDER BY year, title"
+            ).fetchall()
+            if unsure(r, settings.year_cutoff)
+            and r["key"] in seen
+            and seen[r["key"]].next_start >= now
+        ]
     # A show the guide lists under two titles is announced once.
     fresh, dupes, ids = [], [], set()
     for r in pending:
@@ -185,14 +211,16 @@ def message(
     rows: list, seen: dict[str, Seen], settings: Settings, first_run: bool, now: int
 ) -> str:
     tz = ZoneInfo(settings.tz)
+    known = [r for r in rows if not unsure(r, settings.year_cutoff)]
+    maybe = [r for r in rows if unsure(r, settings.year_cutoff)]
     head = (
-        f"Shows before {settings.year_cutoff} already in the TV guide ({len(rows)}):"
+        f"Shows before {settings.year_cutoff} already in the TV guide ({len(known)}):"
         if first_run
-        else f"New show{'s' if len(rows) > 1 else ''} before {settings.year_cutoff}"
+        else f"New show{'s' if len(known) > 1 else ''} before {settings.year_cutoff}"
         " in the TV guide:"
     )
-    lines = [head]
-    for r in rows:
+
+    def line(r) -> str:
         orig = r["tmdb_name"] or r["original_title"]
         name = r["title"] if normalize(orig) == normalize(r["title"]) else f"{r['title']} ({orig})"
         s = seen.get(r["key"])
@@ -202,6 +230,19 @@ def message(
             day = datetime.fromtimestamp(s.next_start, tz).strftime("%a %d %b %H:%M")
             when = f"next {day}" if s.next_start >= now else f"last aired {day}"
         src = "" if r["tmdb_id"] else ", not on TMDB"
-        lines.append(f"• {name}, {r['year']}{src}. {ch}, {when}")
-    lines.append("To record one: Follow on the Shows page, or `aircheck shows follow --title ...`")
+        return f"• {name}, {r['year']}{src}. {ch}, {when}"
+
+    lines = []
+    if known:
+        lines += [head, *map(line, known)]
+        lines.append(
+            "To record one: Follow on the Shows page, or `aircheck shows follow --title ...`"
+        )
+    if maybe:
+        if lines:
+            lines.append("")
+        lines.append("Old series I couldn't identify. Is one of these a cartoon you want?")
+        lines += map(line, maybe)
+        url = f"{settings.public_url.rstrip('/')}/shows?all=1"
+        lines.append(f"To record one: find it on TMDB, then Follow it with that link on {url}")
     return "\n".join(lines)

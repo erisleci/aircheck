@@ -367,6 +367,52 @@ def test_announces_new_old_animated_shows_once(conn, settings):
     assert sent[-1].startswith("New show before 2013")
 
 
+class JinTmdb(FakeTmdb):
+    """TMDB's answers for "Jin Jin": shows called "Jin", and films of the year asked for."""
+
+    def search_tv(self, query, year=None):
+        return [] if year else [TmdbShow(46198, "Jin", "", 2009, [18])]
+
+    def search_movie(self, query, language="en-US", year=None):
+        return [TmdbMovie(39104, "Dragon Ball Z: Super Android 13!", "", 1992, [16], runtime=46)]
+
+
+def test_an_old_series_tmdb_cannot_identify_is_asked_about_once(conn, settings):
+    tmdb = JinTmdb()
+    guide(
+        conn,
+        settings,
+        [
+            show("Xhin Xhini", T0 + 600, 65, "Jin Jin", 1992, "Serial", genres=[""]),
+            show("Seriali i ri", T0 + 9000, 30, "Seriali i ri", 2020, "Serial", genres=[""]),
+            show("Pa vit", T0 + 12000, 30, "Pa vit", None, "Serial", genres=[""]),
+        ],
+        tmdb=tmdb,
+    )
+    # Neither the show "Jin" nor a film that only shares the year.
+    k = kinds.lookup(conn, "jin jin")
+    assert (k["kind"], k["tv_id"], k["movie_id"]) == ("series", None, None)
+    sent = []
+
+    def send(text):
+        sent.append(text)
+        return True
+
+    out = shows.track(conn, settings, tmdb, now=T0, send=send)
+    assert [r["title"] for r in out] == ["Xhin Xhini"]
+    assert sent[0].startswith("Old series I couldn't identify")
+    assert "Xhin Xhini (Jin Jin), 1992, not on TMDB. Tring Kids, next" in sent[0]
+    assert "/shows?all=1" in sent[0]
+    assert shows.track(conn, settings, tmdb, now=T0 + 60, send=send) == []
+
+
+def test_an_unidentified_series_that_has_aired_is_not_announced(conn, settings):
+    tmdb = JinTmdb()
+    slot = show("Xhin Xhini", T0 + 600, 65, "Jin Jin", 1992, "Serial", genres=[""])
+    guide(conn, settings, [slot], tmdb=tmdb)
+    assert shows.track(conn, settings, tmdb, now=T0 + 90000, send=lambda t: True) == []
+
+
 def test_tmdb_without_genres_leaves_it_to_the_guide(conn, settings):
     # TMDB lists Eckhart (2000) with no genres at all: the guide's "animacion" decides.
     tmdb = FakeTmdb([TmdbShow(139423, "Eckhart", "", 2000, []),
