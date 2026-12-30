@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Watch{% endblock %}
 {% block body %}
+{% macro aired(counts) %}{% for name, n in counts %}<span class="nowrap">{{ name }} <b>×{{ n }}</b></span>{{ ' · ' if not loop.last }}{% endfor %}{% endmacro %}
 <style>
 .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px 12px; padding: 14px; }
 .form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
@@ -12,6 +13,7 @@
 .sheet { width: 220px; border-radius: 4px; border: 1px solid var(--line); background: var(--chip); display: block; }
 .strip { display: flex; gap: 8px; overflow-x: auto; margin-top: 8px; }
 .strip a { flex: none; }
+.nowrap { white-space: nowrap; }
 .off { opacity: .6; }
 .live { margin-top: 10px; }
 .live video { width: 100%; max-width: 720px; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; display: block; }
@@ -110,6 +112,7 @@
         {% elif cur.wanted == 0 %}<span class="pill">skip: {{ cur.wanted_reason or 'not wanted' }}</span>{% endif %}
         {% if cur.joined_mid %}<span class="pill">started mid-stream</span>{% endif %}
         <div class="small muted">started {{ when(cur.started_at) }} · last seen {{ when(cur.last_seen_at) }} · {{ (cur.last_seen_at - cur.started_at)|span }}</div>
+        {% if item.broadcasts %}<div class="small muted">times broadcast: {{ aired(item.broadcasts) }}</div>{% endif %}
       </div>
       {% elif item.last_probe %}
       <div class="small muted" style="margin-top:6px">
@@ -203,7 +206,7 @@
 <h2>Detected movies</h2>
 <div class="card">
 <table class="hist">
-  <tr><th>Channel</th><th>Movie</th><th>Started</th><th>Duration</th><th>Status</th><th></th></tr>
+  <tr><th>Channel</th><th>Movie</th><th>Started</th><th>Duration</th><th title="Broadcasts of this film seen on each watched channel, this one included">Times broadcast</th><th>Status</th><th></th></tr>
   {% for a in airings %}
   <tr>
     <td class="small">{{ a.stream_name }}</td>
@@ -216,6 +219,7 @@
     </td>
     <td class="small">{{ when(a.started_at) }}</td>
     <td class="small num">{{ ((a.ended_at or a.last_seen_at) - a.started_at)|span }}</td>
+    <td class="small">{% if a.broadcasts %}{{ aired(a.broadcasts) }}{% else %}<span class="muted">not confirmed</span>{% endif %}</td>
     <td class="small"><span class="pill {{ 'on' if a.status in ('watching', 'recorded') else '' }}">{{ 'ended' if a.saved_by else a.status }}</span></td>
     <td class="r">
       {% if a.saved_by %}

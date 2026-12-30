@@ -1048,6 +1048,44 @@ def is_ending(airing: sqlite3.Row) -> bool:
     return airing["status"] == "watching" and airing["ended_at"] is not None
 
 
+def broadcast_counts(conn: sqlite3.Connection) -> dict[int, list[tuple[str, int]]]:
+    """How often each confirmed film has been on, per watched channel, most often first:
+    {tmdb_id: [(channel, times), ...]}. One broadcast can be several airings (a misread or
+    a long ad break splits it), so those less than WIDEN_S apart count once. A broadcast is
+    confirmed when it was saved, or surely identified and seen twice or for a film's length."""
+    counts: dict[int, dict[int, int]] = {}
+    names: dict[int, str] = {}
+    last: tuple[int, int] | None = None
+    end = 0
+    counted = False
+    for a in conn.execute(
+        """SELECT a.*, w.stream_name FROM watch_airings a
+           JOIN stream_watches w ON w.id = a.watch_id
+           WHERE a.kind = 'movie' AND a.tmdb_id IS NOT NULL
+             AND COALESCE(a.note, '') NOT LIKE 'misread:%'
+             AND COALESCE(a.note, '') NOT LIKE 'false positive%'
+           ORDER BY a.watch_id, a.tmdb_id, a.started_at, a.id"""
+    ):
+        film = (a["watch_id"], a["tmdb_id"])
+        a_end = a["ended_at"] or a["last_seen_at"]
+        if film != last or a["started_at"] - end > WIDEN_S:
+            counted, end = False, a_end
+        last, end = film, max(end, a_end)
+        confirmed = a["status"] == "recorded" or (
+            a["confidence"] == "high"
+            and (a["probes"] >= 2 or a_end - a["started_at"] >= MIN_MOVIE_S)
+        )
+        if confirmed and not counted:
+            counted = True
+            names[a["watch_id"]] = a["stream_name"]
+            per = counts.setdefault(a["tmdb_id"], {})
+            per[a["watch_id"]] = per.get(a["watch_id"], 0) + 1
+    return {
+        tmdb_id: sorted(((names[w], n) for w, n in per.items()), key=lambda c: (-c[1], c[0]))
+        for tmdb_id, per in counts.items()
+    }
+
+
 def _same_probe(row: sqlite3.Row, probe: ProbeResult) -> bool:
     if row["kind"] != probe.kind:
         return False

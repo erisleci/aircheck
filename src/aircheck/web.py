@@ -2027,6 +2027,7 @@ def watch_page(request: Request, conn: sqlite3.Connection = Conn):
            FROM stream_watches w JOIN iptv_sources s ON s.id = w.source_id
            ORDER BY w.enabled DESC, w.id"""
     ).fetchall()
+    broadcasts = watch.broadcast_counts(conn)
     watches = []
     for w in rows:
         cur = (
@@ -2047,6 +2048,7 @@ def watch_page(request: Request, conn: sqlite3.Connection = Conn):
                 "w": w,
                 "current": cur,
                 "current_link": _airing_link(conn, cur),
+                "broadcasts": broadcasts.get(cur["tmdb_id"], []) if cur else [],
                 "last_probe": last_probe,
                 "sheet_url": _sheet_url(w["id"], last_probe["sheet_path"]) if last_probe else None,
                 "segments": segs,
@@ -2058,6 +2060,7 @@ def watch_page(request: Request, conn: sqlite3.Connection = Conn):
         {
             **dict(a),
             "link": _airing_link(conn, a),
+            "broadcasts": broadcasts.get(a["tmdb_id"], []),
             "saved_by": a["ended_at"] + watch.EXPORT_AFTER_S if watch.is_ending(a) else None,
         }
         for a in conn.execute(

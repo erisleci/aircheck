@@ -2061,3 +2061,41 @@ def test_other_feeds_of_a_watched_channel(tmp_path: Path, monkeypatch):
         "http://own/1.ts", "http://own/2.ts", "http://spare/3.ts",
     ]  # fmt: skip
     conn.close()
+
+
+def test_broadcast_counts_per_channel(tmp_path: Path):
+    app = create_app(Settings(_env_file=None, appdata_root=tmp_path / "app"))
+    with TestClient(app) as client:
+        conn = app.state.db
+        sid = _add_source(conn, "kids")
+
+        def channel(name: str) -> int:
+            return conn.execute(
+                """INSERT INTO stream_watches (source_id, channel_key, stream_name, stream_url)
+                   VALUES (?, ?, ?, 'http://tuner.local/live/3.ts')""",
+                (sid, name, name),
+            ).lastrowid
+
+        def air(wid, tmdb_id, start, end, probes=2, conf="high", status="skipped", note=None):
+            conn.execute(
+                """INSERT INTO watch_airings (watch_id, status, tmdb_id, detected_title, kind,
+                       confidence, started_at, ended_at, last_seen_at, probes, note)
+                   VALUES (?, ?, ?, 'Film', 'movie', ?, ?, ?, ?, ?, ?)""",
+                (wid, status, tmdb_id, conf, start * 60, end * 60, end * 60, probes, note),
+            )
+
+        with conn:
+            one, two = channel("One"), channel("Two")
+            air(one, 862, 0, 80)
+            air(one, 862, 90, 100)  # the end of the same broadcast
+            air(one, 862, 400, 410, probes=1)  # its second half confirms it
+            air(one, 862, 420, 480)
+            air(two, 862, 90, 170, probes=1)  # one reading, but a film's length
+            air(two, 862, 600, 620, probes=1)  # a single short reading
+            air(two, 862, 900, 990, note="misread: Shrek was still on")
+            air(two, 808, 1100, 1190, conf="medium")
+            air(two, 809, 1200, 1290, conf="medium", status="recorded", probes=1)
+        assert watch.broadcast_counts(conn) == {862: [("One", 2), ("Two", 1)], 809: [("Two", 1)]}
+        page = client.get("/watch").text
+        assert "One <b>×2</b>" in page and "Two <b>×1</b>" in page
+        assert "not confirmed" in page
