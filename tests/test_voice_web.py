@@ -502,3 +502,37 @@ def test_person_page_joins_two_spellings_of_one_actor(web, settings):
         assert "Role One" in page and "Role Two" in page
     assert "Role One" not in client.get(f"/archive/person/{data['person_id']}").text
     assert voice._people(conn).canon[other] == voice._people(conn).canon[main]
+
+
+@pytest.mark.parametrize(
+    ("health", "needs_trim", "queued"),
+    [("ok", 0, ["voice_analyze"]), ("ok", 1, ["autotrim"]), ("suspect", 0, [])],
+)
+def test_command_line_ingest_queues_what_follows(
+    web, settings, monkeypatch, tmp_path, health, needs_trim, queued
+):
+    from aircheck.__main__ import ingest
+
+    _, conn = web
+    cid = _seed_voice_data(conn, settings)["cid1"]
+    with conn:
+        conn.execute("DELETE FROM jobs")
+        conn.execute("DELETE FROM voice_clusters")
+        conn.execute(
+            "UPDATE copies SET health = ?, needs_trim = ? WHERE id = ?", (health, needs_trim, cid)
+        )
+    settings.voice_enabled = settings.autotrim = True
+    monkeypatch.setattr(voice, "missing_models", lambda _d: [])
+    result = SimpleNamespace(
+        status="filed", path="x", health=health, audio_lang="sq", title_id=1, copy_id=cid, notes=[]
+    )
+    monkeypatch.setattr(
+        services, "ingester", lambda *_: SimpleNamespace(ingest=lambda _p, _h: result)
+    )
+    args = argparse.Namespace(
+        path=str(tmp_path / "film.mkv"), tmdb=None, label=None, sq=None, year=None, lang=None,
+        source=None, check_lang=False,
+    )  # fmt: skip
+    ingest(settings, args)
+    ingest(settings, args)  # a second run doesn't queue it twice
+    assert [r["type"] for r in conn.execute("SELECT type FROM jobs")] == queued

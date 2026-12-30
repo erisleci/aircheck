@@ -20,6 +20,38 @@ from .tmdb import client_from_settings
 log = logging.getLogger(__name__)
 
 
+def queue_voice(settings: Settings, conn: sqlite3.Connection, copy_id: int) -> None:
+    """Queue the voice analysis of a healthy, trimmed film that has none yet."""
+    if not settings.voice_enabled:
+        return
+    from . import voice
+
+    if voice.missing_models(settings.models_dir):
+        return
+    row = conn.execute(
+        """SELECT c.id FROM copies c
+           JOIN titles t ON t.id = c.title_id
+           WHERE c.id = ? AND t.kind = 'movie'
+             AND c.health = 'ok' AND c.needs_trim = 0
+             AND NOT EXISTS (
+                 SELECT 1 FROM voice_clusters vc WHERE vc.copy_id = c.id
+             )""",
+        (copy_id,),
+    ).fetchone()
+    if row and not jobs.pending(conn, "voice_analyze", "copy_id", copy_id):
+        jobs.enqueue(conn, "voice_analyze", {"copy_id": copy_id})
+
+
+def queue_after_ingest(settings: Settings, conn: sqlite3.Connection, copy_id: int) -> None:
+    """Queue what follows a filed copy, whether the inbox or the command line filed it:
+    auto-trim when it needs trimming, else its voices."""
+    if settings.autotrim:
+        row = conn.execute("SELECT needs_trim FROM copies WHERE id = ?", (copy_id,)).fetchone()
+        if row and row["needs_trim"] and not jobs.pending(conn, "autotrim", "copy_id", copy_id):
+            jobs.enqueue(conn, "autotrim", {"copy_id": copy_id})
+    queue_voice(settings, conn, copy_id)
+
+
 @cache
 def _detector(model: str, root: str) -> WhisperDetector:
     # One model per process: it is large, and loading it takes a while.
@@ -68,26 +100,6 @@ def job_handlers(
             if until := window.quiet_until(settings):
                 raise jobs.Defer(until, "quiet hours")
 
-        def _maybe_queue_voice(copy_id: int) -> None:
-            if not settings.voice_enabled:
-                return
-            from . import voice
-
-            if voice.missing_models(settings.models_dir):
-                return
-            row = conn.execute(
-                """SELECT c.id FROM copies c
-                   JOIN titles t ON t.id = c.title_id
-                   WHERE c.id = ? AND t.kind = 'movie'
-                     AND c.health = 'ok' AND c.needs_trim = 0
-                     AND NOT EXISTS (
-                         SELECT 1 FROM voice_clusters vc WHERE vc.copy_id = c.id
-                     )""",
-                (copy_id,),
-            ).fetchone()
-            if row and not jobs.pending(conn, "voice_analyze", "copy_id", copy_id):
-                jobs.enqueue(conn, "voice_analyze", {"copy_id": copy_id})
-
         def _voice_progress(job_id: int | None, default_stage: str, stoppable: bool = False):
             def report(*args) -> None:
                 if stoppable:
@@ -111,14 +123,8 @@ def job_handlers(
                 return  # already ingested or removed by hand
             res = ing.ingest(path)
             copy_id = getattr(res, "copy_id", None)
-            if copy_id and settings.autotrim:
-                row = conn.execute(
-                    "SELECT needs_trim FROM copies WHERE id = ?", (copy_id,)
-                ).fetchone()
-                if row and row["needs_trim"]:
-                    jobs.enqueue(conn, "autotrim", {"copy_id": copy_id})
             if copy_id:
-                _maybe_queue_voice(copy_id)
+                queue_after_ingest(settings, conn, copy_id)
 
         def epg(payload: dict) -> None:
             """Refresh the guide, then queue the next refresh. The channel list is read
@@ -284,7 +290,7 @@ def job_handlers(
             checks.check(conn, copy_id, to_trash=ing._to_trash)
             if ing.refresh:
                 ing.refresh()
-            _maybe_queue_voice(copy_id)
+            queue_voice(settings, conn, copy_id)
 
         def voice_analyze(payload: dict) -> None:
             from . import voice

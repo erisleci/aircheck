@@ -70,6 +70,8 @@ def ingest(settings: Settings, args: argparse.Namespace) -> None:
         hints.check_language = True
     hints = Hints.from_dict(hints.__dict__)
     r = services.ingester(settings, conn).ingest(path, hints)
+    if r.copy_id:
+        services.queue_after_ingest(settings, conn, r.copy_id)
     print(f"{r.status}: {r.path}")
     print(
         f"  health={r.health} audio_lang={r.audio_lang} title_id={r.title_id} copy_id={r.copy_id}"
