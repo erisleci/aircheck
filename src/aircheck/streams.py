@@ -18,7 +18,7 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -34,13 +34,27 @@ Stream = tuple[str, str, str, int]  # channel key, stream name, url, priority
 
 
 def masked(url: str, *, reveal: bool = False) -> str:
-    """A source URL safe to display in the UI: query parameters are redacted unless reveal=True."""
+    """A source URL safe to display in the UI. A playlist link can carry a login anywhere,
+    so only its host is shown unless reveal=True. A local path is shown as it is."""
     if reveal or not url.startswith(("http://", "https://")):
         return url
-    u = urlparse(url)
-    host = u.hostname or u.netloc
-    port = f":{u.port}" if u.port else ""
-    return f"{u.scheme}://{host}{port}{u.path}" + ("?…" if u.query else "")
+    return scrub(url)
+
+
+_URL = re.compile(r"\b([a-z][a-z0-9+.-]*)://([^\s/?#'\"<>]*)([^\s'\"<>]*)", re.I)
+_LOGIN = re.compile(r"\b(username|password|user|pass|token)=[^&\s'\"<>]+", re.I)
+_CUT = re.compile(r"^(?!\S*://)\S*/\S*/")
+
+
+def scrub(text: str | None) -> str:
+    """An error text fit to show on a page. A stream's address may carry a login in its
+    path or query, so an address in the text is cut to its host; so is the rest of one
+    whose beginning was cut off when the error was stored."""
+
+    def host(m: re.Match) -> str:
+        return f"{m[1]}://{m[2].rpartition('@')[2]}" + ("/…" if len(m[3]) > 1 else "")
+
+    return _LOGIN.sub(r"\1=…", _URL.sub(host, _CUT.sub("…/", text or "")))
 
 
 def parse_backups(text: str | None) -> list[str]:

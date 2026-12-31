@@ -1,105 +1,30 @@
 {% extends "base.html" %}
 {% block title %}Voice actors{% endblock %}
 {% block body %}
-<style>
-.voice-head { display: flex; gap: 14px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; margin-bottom: 14px; }
-.voice-head .sub { margin-bottom: 0; }
-.actor-row { align-items: center !important; }
-.actor-row img.av, .actor-row .ph { width: 44px; height: 44px; border-radius: 50%; object-fit: cover; background: var(--chip); flex: none; }
-.play-btn { min-width: 118px; text-align: center; }
-.play-btn.playing { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-</style>
-
-<div class="voice-head">
-  <div>
-    <h1>Voice actors</h1>
-    <p class="sub">{{ stats.enrolled_actors }} enrolled voice actors with recorded voiceprints and playable clips (actors appearing in at least 3 known-cast films).</p>
-  </div>
-  <div class="actions">
-    <a class="btn" href="/voice">Back to voice review</a>
-  </div>
-</div>
-
-<div class="filters">
-  <a href="/voice?tab=actors">Actor review{% if stats.actor_pending %} · {{ stats.actor_pending }}{% endif %}</a>
-  <a href="/voice?tab=dubs">Dub checks{% if stats.dub_pending %} · {{ stats.dub_pending }}{% endif %}</a>
-  <a href="/voice?tab=applied">Confirmed &amp; auto{% if stats.accepted + stats.auto_applied %} · {{ stats.accepted + stats.auto_applied }}{% endif %}</a>
-  <a href="/voice?tab=rejected">Rejected{% if stats.rejected %} · {{ stats.rejected }}{% endif %}</a>
-  <a class="on" href="/voice/actors">Voice actors{% if stats.enrolled_actors %} · {{ stats.enrolled_actors }}{% endif %}</a>
-</div>
-
-<form class="search" method="get" action="/voice/actors">
-  <input type="search" name="q" value="{{ q }}" placeholder="Filter voice actors by name…">
-  <button class="primary">Search</button>
-  {% if q %}<a class="btn" href="/voice/actors">Clear</a>{% endif %}
-</form>
-
-<div class="card list">
+{% call ui.heading("Voice actors", "Voices", "/voice") %}<a class="button" href="/voice">Back to review</a>{% endcall %}
+{{ ui.tabs(tabs, "/voice/actors", "Voice lists") }}
+{% call ui.filter_bar("/voice/actors", q, "Search voice actors", "/voice/actors" if q) %}
+  {{ ui.select("sort", "Sort by", sorts.items(), sort) }}
+{% endcall %}
+{% if actors %}
+{{ ui.pager(pages, "actor") }}
 {% for a in actors %}
-  <div class="row actor-row">
-    {% if a.photo %}<img class="av" src="/archive/file/{{ a.photo | urlencode }}" alt="" loading="lazy">{% else %}<div class="ph"></div>{% endif %}
-    <div class="grow">
-      <div class="title">
-        <a href="/archive/person/{{ a.person_id }}">{{ a.name }}</a>
-      </div>
-      <div class="chips">
-        <span class="chip num">{{ a.n_films }} film{{ 's' if a.n_films != 1 }}</span>
-        <span class="chip muted num">{{ a.speech_s | span }} speech</span>
-        {% if a.sample_copy_id and a.sample_clip %}
-          <span class="chip muted">sample: <a href="/copies/{{ a.sample_copy_id }}">{{ a.sample_title or ('Copy #' ~ a.sample_copy_id) }}</a> ({{ a.sample_clip[0] | mmss }})</span>
-        {% endif %}
+<div class="item tall">
+  <div class="grow">
+    <div class="media">{{ ui.portrait(a.photo) }}
+      <div class="grow">
+        <a class="name" href="/archive/person/{{ a.person_id }}">{{ a.name }}</a>
+        <small>{{ a.n_films }} film{{ "s" if a.n_films != 1 }} · {{ a.speech_s | span }} of speech</small>
+        {% if a.sample_copy_id and a.sample_clip %}<details><summary>Sample details</summary><small><a href="/copies/{{ a.sample_copy_id }}?back_to={{ pages.here | urlencode }}">{{ a.sample_title or "Copy " ~ a.sample_copy_id }}</a> at {{ a.sample_clip[0] | mmss }}</small></details>{% endif %}
       </div>
     </div>
-    <div class="actions">
-      {% if a.sample_copy_id and a.sample_clip %}
-        <button type="button" class="play-btn"
-                data-src="/voice/clip/{{ a.sample_copy_id }}?start={{ '%.2f' % a.sample_clip[0] }}&amp;end={{ '%.2f' % a.sample_clip[1] }}">
-          ▶ Play voice
-        </button>
-      {% else %}
-        <span class="small muted">No clip</span>
-      {% endif %}
-    </div>
   </div>
-{% else %}
-  <div class="empty">
-    {% if q %}No enrolled voice actors matching “{{ q }}”.{% else %}No voice actors enrolled yet.{% endif %}
-  </div>
-{% endfor %}
+  {% if a.sample_copy_id and a.sample_clip %}<audio controls preload="none" aria-label="Voice of {{ a.name }}" src="/voice/clip/{{ a.sample_copy_id }}?start={{ '%.2f' % a.sample_clip[0] }}&amp;end={{ '%.2f' % a.sample_clip[1] }}"></audio>
+  {% else %}<span class="muted">No sample</span>{% endif %}
 </div>
-
-<audio id="voice-player" preload="none" style="display:none"></audio>
-<script>
-(() => {
-  const player = document.getElementById("voice-player");
-  let active = null;
-  function reset() {
-    if (!active) return;
-    active.classList.remove("playing");
-    active.textContent = "▶ Play voice";
-    active = null;
-  }
-  player.addEventListener("ended", reset);
-  player.addEventListener("error", () => {
-    if (active) { active.textContent = "Clip error"; active.classList.remove("playing"); active = null; }
-  });
-  document.addEventListener("click", (e) => {
-    const btn = e.target.closest(".play-btn");
-    if (!btn) return;
-    const src = btn.dataset.src;
-    if (active === btn && !player.paused) {
-      player.pause();
-      reset();
-      return;
-    }
-    reset();
-    active = btn;
-    btn.classList.add("playing");
-    btn.textContent = "■ Stop";
-    if (player.getAttribute("src") !== src) player.src = src;
-    player.currentTime = 0;
-    player.play().catch(reset);
-  });
-})();
-</script>
+{% endfor %}
+{{ ui.pager(pages, "actor", bottom=true) }}
+{% else %}
+<p class="empty">{% if q %}No results for “{{ q }}”.{% else %}No enrolled actors.{% endif %}</p>
+{% endif %}
 {% endblock %}

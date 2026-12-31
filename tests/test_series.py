@@ -390,7 +390,7 @@ def test_shows_and_episodes_pages(settings):
         r = client.post(f"/shows/{sid}/per-day", data={"per_day": ""})
         assert "Unnumbered airings: every airing." in r.text
         assert conn.execute("SELECT max_per_day FROM series_follow").fetchone()[0] is None
-        assert "following" in client.get("/guide?all=1").text
+        assert "Following" in client.get("/guide?all=1").text
 
         ing = Ingester(settings, conn, Matcher(conn, tmdb), None, health_gap_s=1.0)
         res = ing.ingest(make_episode(settings.scratch_root / "1.ts", seed=8), hints())
@@ -404,12 +404,12 @@ def test_shows_and_episodes_pages(settings):
         ).fetchone()[0]
         r = client.post(f"/episodes/{res.copy_id}", data={"episode": [str(ep2)]})
         assert "Filed as Inspector Gadget S01E02" in r.text
-        assert "✓ E02" in client.get(f"/shows/{sid}").text
+        assert "S01E02.mkv" in client.get(f"/shows/{sid}?have=yes").text
         # It waits on the Trim page too, by its episode.
         r = client.get("/trim")
         assert f"/trim/{res.copy_id}" in r.text and "Inspector Gadget S01E02" in r.text
         page = client.get(f"/trim/{res.copy_id}")
-        assert page.status_code == 200 and "Episode starts at" in page.text
+        assert page.status_code == 200 and "first frame of the episode" in page.text
         # Films only on the catalog.
         assert "Inspector Gadget" not in client.get("/").text
 

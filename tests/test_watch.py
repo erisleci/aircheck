@@ -298,7 +298,7 @@ def test_watch_web_routes(tmp_path: Path):
 
         r = client.get("/watch")
         assert r.status_code == 200
-        assert "Continuous channel watch" in r.text
+        assert "Channel watch" in r.text
 
         r = client.post(
             "/watch",
@@ -1066,7 +1066,7 @@ def test_watch_airing_titles_link_to_copy_or_tmdb(tmp_path: Path):
         assert "/titles/" not in page
         assert f'href="/copies/{copy_id}"' in page
         assert 'href="https://www.themoviedb.org/movie/808"' in page
-        assert "<b>Mystery</b>" in page
+        assert "<strong>Mystery</strong>" in page
 
 
 def _segs(folder: Path, starts: list[int]) -> None:
@@ -1453,9 +1453,9 @@ def test_save_route_on_air(tmp_path: Path):
     app = create_app(s)
     with TestClient(app) as client:
         r = client.post(f"/watch/airings/{air['id']}/save", follow_redirects=True)
-        assert "once it ends" in r.text and "saves when it ends" in r.text
+        assert "once it ends" in r.text and "Saves when it ends" in r.text
         r = client.post(f"/watch/airings/{air['id']}/unsave", follow_redirects=True)
-        assert "saves when it ends" not in r.text
+        assert "Saves when it ends" not in r.text
 
 
 def _split_watch(tmp_path: Path):

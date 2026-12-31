@@ -105,7 +105,7 @@ def test_build_now_tonight_and_estimate(settings, conn):
     assert n["pct"] == pytest.approx(25) and n["eta_s"] == pytest.approx(60)
     assert tr.tonight["downloaded"] == 3 and tr.tonight["missing"] == 1
     assert tr.tonight["bytes"] == 3e9 and tr.tonight["rate"] == pytest.approx(3e9 / 120)
-    assert [h["name"] for h in tr.history][:2] == ["Film 5 (1990)", "Film 4 (1990)"]
+    assert [h["name"] for h in tracker.history(conn)][:2] == ["Film 5 (1990)", "Film 4 (1990)"]
     assert len(tr.next_up) == 5
 
     e = tr.estimate
@@ -157,10 +157,11 @@ def test_tracker_pages(settings):
     app = create_app(settings)
     with TestClient(app) as client:
         r = client.get("/tracker")
-        assert r.status_code == 200 and "Live downloads" in r.text and "/tracker/live" in r.text
+        assert r.history[0].headers["location"] == "/downloads#now"
+        assert r.status_code == 200 and "/tracker/live" in r.text
         live = client.get("/tracker/live")
         assert live.status_code == 200 and "<html" not in live.text
-        assert "Nothing to download" in live.text
+        assert "Nothing is queued." in live.text
         conn = db.connect(settings.db_path)
         add_fetch(
             conn,
@@ -172,7 +173,7 @@ def test_tracker_pages(settings):
         conn.close()
         live = client.get("/tracker/live").text
         assert "Film 1 (1990)" in live and "50%" in live and "30.0 MB/s" in live
-        assert "2</b> films left" in live
+        assert "2 films left" in live
 
 
 def test_last_night_excludes_daytime_downloads(settings, conn):
@@ -181,7 +182,7 @@ def test_last_night_excludes_daytime_downloads(settings, conn):
     add_fetch(conn, 2, status="done", updated=ts(20, day=7), progress=p)  # by hand, evening
     tr = tracker.build(conn, settings, ts(0, 30))  # before tonight's window
     assert not tr.window.open_now and tr.tonight["downloaded"] == 1
-    assert len(tr.history) == 2
+    assert len(tracker.history(conn)) == 2
 
 
 def test_tracker_says_when_a_delayed_queue_starts(settings):
@@ -193,4 +194,4 @@ def test_tracker_says_when_a_delayed_queue_starts(settings):
             conn.execute("UPDATE jobs SET run_after = unixepoch() + 1800")
         conn.close()
         live = client.get("/tracker/live").text
-        assert "The next download starts at" in live
+        assert "Film 1 (1990) starts at" in live

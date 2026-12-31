@@ -1,44 +1,74 @@
 {% extends "base.html" %}
-{% block title %}Find the film{% endblock %}
+{% block title %}Find film{% endblock %}
+{% block keys %} <kbd>J</kbd> and <kbd>K</kbd> go to the next and previous item. <kbd>1</kbd> to <kbd>4</kbd> go to a film's button.{% endblock %}
+{% set r = item.row %}
+{% macro choice(n, m, title, second, poster=none, note="") %}
+<form class="choice" method="post" action="/match/{{ kind }}/{{ r.id }}">
+  {{ ui.decision(place, origin) }}<input type="hidden" name="tmdb_id" value="{{ m.tmdb_id }}">
+  {{ ui.cover(poster) }}
+  <div class="grow">
+    <strong>{{ title }}{% if m.year %} ({{ m.year }}){% endif %}</strong>
+    {% if second %}<small>{{ second }}</small>{% endif %}
+    <small>{% if note %}{{ note }} · {% endif %}<a href="https://www.themoviedb.org/movie/{{ m.tmdb_id }}" target="_blank" rel="noopener">TMDB</a></small>
+  </div>
+  <button data-busy="Matching…"{% if n <= 4 %} data-key="{{ n }}"{% endif %}{{ ' disabled' if item.busy }}>Use this film<span class="aloud">: {{ title }}</span></button>
+</form>
+{% endmacro %}
 {% block body %}
-<h1>Find the film</h1>
-<p class="sub">
-{% if kind == 'site' %}
-  Post: <b>{{ row.title_sq or row.title_en }}</b>{% if row.title_sq and row.title_en %} · {{ row.title_en }}{% endif %}{% if row.year %} · {{ row.year }}{% endif %}
-  · <a href="{{ row.url }}" target="_blank" rel="noopener">open post</a>
-{% elif kind == 'ref' %}
-  Archive: <b>{{ row.title_sq }}</b> · {{ row.title_en }} · {{ row.year }}{% if row.original_title %} · {{ row.original_title }}{% endif %}
-  · <a href="/archive/{{ row.id }}">archive page</a>
-{% else %}
-  File: <b>{{ row.path.rsplit('/', 1)[-1] }}</b>
-{% endif %}
-</p>
-<form class="search" method="get">
-  <input type="search" name="q" value="{{ text }}" placeholder="Title in any language, a TMDB ID or link">
-  <input type="number" name="year" value="{{ year or '' }}" placeholder="Year" style="width:90px;flex:none">
-  <button>Search</button>
-</form>
-<p class="muted small" style="margin-top:-8px">The year narrows TMDB's search a lot; clear it to search every year.</p>
-{% if error %}<div class="msg">{{ error }}</div>{% endif %}
-<div class="grid">
-{% for m in results %}
-  <form class="card pick" method="post">
-    <input type="hidden" name="tmdb_id" value="{{ m.tmdb_id }}">
-    {% if m.poster_url %}<img src="{{ m.poster_url }}" alt="" loading="lazy">{% else %}<img alt="">{% endif %}
-    <div class="title small">{{ m.title }}{% if m.year %} ({{ m.year }}){% endif %}</div>
-    {% if m.original_title and m.original_title != m.title %}<div class="muted small">{{ m.original_title }}</div>{% endif %}
-    <div class="small {{ '' if m.animated else 'muted' }}">{{ 'Animated' if m.animated else 'Not animated' }} · <a href="https://www.themoviedb.org/movie/{{ m.tmdb_id }}" target="_blank" rel="noopener">TMDB</a></div>
-    <button class="primary">This one</button>
-  </form>
-{% else %}
-  {% if text and not error %}<div class="empty">No results for "{{ text }}". Try the English or original title.</div>{% endif %}
-{% endfor %}
+{% call ui.heading(item.title, origin_name, place.list, sq=kind != "copy" and r.title_sq) %}{{ ui.steps(place) }}{% endcall %}
+{% if item.busy %}<div class="flash muted">{{ ui.icon("clock") }}<span>This file is being filed under the film picked for it.</span></div>
+{% elif place.left is not none and not place.waits %}<div class="flash muted">{{ ui.icon("check") }}<span>This one has already been dealt with.</span></div>{% endif %}
+<div class="spread identity">
+  <div class="grow">
+    <p class="muted">{{ [{"copy": "File", "site": "Site post", "ref": "Archive film"}[kind], item.other, item.year, r.source_kind if kind == "copy" else r.site if kind == "site" else r.source] | select | join(" · ") }}</p>
+    {% if kind == "copy" %}<div class="states-row">{{ ui.status("health", r.health) }}{% if r.audio_lang %}{{ ui.status("language", "sq" if r.audio_lang == "sq" else "other") }}{% endif %}</div>{% endif %}
+    {% if kind == "copy" and r.title_id is not none %}<p class="muted">Picking another film moves the file.</p>{% endif %}
+  </div>
+  {% if kind != "copy" %}
+  <form method="post" action="/{{ kind }}/{{ r.id }}/skip" {{ ui.confirm("Skip " ~ item.title ~ "? It will leave Matches and there’s no undo here.", "Skip") }}>{{ ui.decision(place, origin) }}<button>Skip</button></form>
+  {% endif %}
 </div>
-<h2>Or enter a TMDB ID or link</h2>
-<form method="get" class="actions">
-  <input type="hidden" name="year" value="">
-  <input type="text" name="q" placeholder="10681, 10681-wall-e or the TMDB link" required style="flex:1;max-width:420px">
-  <button>Look it up</button>
-</form>
-<p class="muted small">Pasting the whole link works, e.g. themoviedb.org/movie/<b>10681</b>-wall-e. You see the film before picking it. Films only: a themoviedb.org/<b>tv</b>/ link is a series, which the app doesn't archive yet.</p>
+{% call ui.details("Source details") %}
+  <dl class="facts">
+    {% if kind == "copy" %}<dt>File</dt><dd>{{ r.path }}</dd><dt>Details</dt><dd><a href="/copies/{{ r.id }}">Film details</a></dd>
+    {% elif kind == "site" %}<dt>Post</dt><dd><a href="{{ r.url }}" target="_blank" rel="noopener">Open post</a></dd>{% if r.dub_label %}<dt>Studio</dt><dd>{{ r.dub_label }}</dd>{% endif %}
+    {% else %}<dt>Archive</dt><dd><a href="/archive/{{ r.id }}">Archive page</a></dd>{% if r.original_title %}<dt>Original title</dt><dd>{{ r.original_title }}</dd>{% endif %}{% if r.url %}<dt>Source</dt><dd><a href="{{ r.url }}" target="_blank" rel="noopener">{{ r.source }}</a></dd>{% endif %}{% endif %}
+  </dl>
+{% endcall %}
+
+{% if item.candidates %}
+<section class="section">
+  {{ ui.section_head("Suggested") }}
+  <div class="choices">
+  {% for m in item.candidates %}{{ choice(loop.index, m, m.title, "", note="Score " ~ (m.score | round | int) if m.score else "") }}{% endfor %}
+  </div>
+</section>
+{% endif %}
+
+<section class="section">
+  {{ ui.section_head("Search TMDB") }}
+  <form class="toolbar" method="get" role="search">
+    <input type="hidden" name="back_to" value="{{ origin }}">
+    <div class="find">{{ ui.icon("search") }}<input type="search" name="q" value="{{ text }}" aria-label="Title, TMDB ID or link" placeholder="Title, TMDB ID or link" data-find></div>
+    <input class="year" type="number" name="year" value="{{ year or '' }}" aria-label="Year, empty for every year" placeholder="Year">
+    <button>Search</button>
+  </form>
+  {% if error %}<div class="flash bad" role="alert">{{ ui.icon("error") }}<span>{{ error }}</span></div>{% endif %}
+  {% if results %}
+  <p class="muted found">{% if results | length == 12 %}Top 12 matches. {% endif %}{% if year %}Films from around {{ year }} come first; clear the year to search every year.{% endif %}</p>
+  <div class="choices">
+  {% for m in results %}{{ choice(loop.index + item.candidates | length, m, m.title, m.original_title if m.original_title != m.title, m.poster_url, "Animated" if m.animated else "Not animated") }}{% endfor %}
+  </div>
+  {% elif text and not error %}<p class="empty">No films found. Try the original title{% if year %} or clear the year{% endif %}.</p>{% endif %}
+  {% if can_search %}
+  {% call ui.details("Look up by ID") %}
+    <form method="get" class="toolbar">
+      <input type="hidden" name="back_to" value="{{ origin }}"><input type="hidden" name="year" value="">
+      <input class="grow" type="text" name="q" aria-label="TMDB ID or link" placeholder="10681, 10681-wall-e or the TMDB link" required>
+      <button>Look it up</button>
+    </form>
+    <p class="muted">You see the film before picking it. A link to a series (themoviedb.org/tv/…) can't be matched here.</p>
+  {% endcall %}
+  {% endif %}
+</section>
 {% endblock %}

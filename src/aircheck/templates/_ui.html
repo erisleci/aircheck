@@ -1,0 +1,276 @@
+{# The parts every page is built from. Import it: {% import "_ui.html" as ui %} #}
+{%- set icons = {
+  "overview": "M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z",
+  "catalog": "M3 4h18v16H3zM7 4v16M17 4v16M3 9h4m10 0h4M3 15h4m10 0h4",
+  "shows": "M3 7h18v13H3zM6 3h12M8 11l5 2.5-5 2.5z",
+  "archive": "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
+  "publish": "M12 16V3m-6 6 6-6 6 6M4 15v6h16v-6",
+  "guide": "M3 5h18v16H3zM7 3v5m10-5v5M3 11h18M7 15h4",
+  "watch": "M2 12Q12 -3 22 12Q12 27 2 12ZM16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0",
+  "aired": "M3 10a9 9 0 1 1 1 7M3 4v6h6M12 7v6l3 2",
+  "wanted": "M5 3h14v18l-7-5-7 5z",
+  "downloads": "M12 3v13m-6-6 6 6 6-6M4 16v5h16v-5",
+  "search": "M10 17a7 7 0 1 1 0-14 7 7 0 1 1 0 14m5-2 6 6",
+  "trim": "M9 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0m0 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0M8 8l13 12M8 16 21 4",
+  "episodes": "M3 4h18v12H3zM6 20h12M10 7v6l5-3z",
+  "voices": "M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4",
+  "sources": "M3 4h18v6H3zM3 14h18v6H3zM6 7h1m-1 10h1",
+  "jobs": "M3 6h3m4 0h11M3 12h3m4 0h11M3 18h3m4 0h11",
+  "more": "M4 12h.1m7.9 0h.1m7.9 0h.1",
+  "arrow": "M9 5l7 7-7 7",
+  "next": "M4 12h16m-6-6 6 6-6 6",
+  "back": "M20 12H4m6-6-6 6 6 6",
+  "play": "M6 4v16l13-8z",
+  "pause": "M7 5v14m10-14v14",
+  "check": "M4 12l5 5L20 6",
+  "error": "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v6m0 3v.1",
+  "warn": "M12 3 2 21h20ZM12 9v5m0 3v.1",
+  "clock": "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l4 2",
+  "rec": "M18 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0",
+  "live": "M5 5q-6 7 0 14M19 5q6 7 0 14M8 8q-3 4 0 8M16 8q3 4 0 8M12 11v2",
+  "minus": "M5 12h14",
+  "sun": "M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5",
+  "moon": "M20 14.5A8.5 8.5 0 1 1 9.5 4 7 7 0 0 0 20 14.5z",
+} -%}
+
+{% macro icon(name) -%}
+<svg class="i i-{{ name }}" viewBox="0 0 24 24" aria-hidden="true"><path d="{{ icons[name] }}"/></svg>
+{%- endmacro %}
+
+{#- What a stored value is called on a page, with its icon and tone: one place, so a
+    state looks the same everywhere. Later pages add their own words here. -#}
+{%- set states = {
+  "health": {
+    "ok": ("Healthy", "check", "ok"),
+    "suspect": ("Check", "warn", "warn"),
+    "bad": ("Bad", "error", "bad"),
+  },
+  "recording": {
+    "recording": ("Recording", "rec", "bad"),
+    "scheduled": ("Scheduled", "clock", ""),
+    "failed": ("Failed", "error", "bad"),
+    "done": ("Recorded", "check", "ok"),
+  },
+  "test": {
+    "ok": ("Test passed", "check", "ok"),
+    "failed": ("Test failed", "error", "bad"),
+    "running": ("Testing", "play", ""),
+    "queued": ("Test queued", "clock", ""),
+    "none": ("Not tested", "minus", "muted"),
+  },
+  "programme": {
+    "on_air": ("On air", "live", ""),
+    "wanted": ("Wanted", "wanted", ""),
+    "owned": ("Owned", "check", "muted"),
+    "following": ("Following", "check", "muted"),
+    "unmatched": ("No match", "warn", "warn"),
+    "other": ("Not wanted", "minus", "muted"),
+  },
+  "stream": {
+    "streaming": ("Streaming", "live", "ok"),
+    "error": ("Stream error", "error", "bad"),
+    "idle": ("Idle", "minus", "muted"),
+    "paused": ("Paused", "pause", "muted"),
+  },
+  "airing": {
+    "watching": ("On air", "live", ""),
+    "ending": ("Ending", "live", ""),
+    "recorded": ("Saved", "check", "ok"),
+    "skipped": ("Not saved", "minus", "muted"),
+    "failed": ("Failed", "error", "bad"),
+  },
+  "publish": {
+    "publish": ("Encoding", "play", ""),
+    "publish_upload": ("Uploading", "play", ""),
+    "queued": ("Queued", "clock", ""),
+    "paused": ("Paused", "pause", "muted"),
+    "failed": ("Failed", "error", "bad"),
+    "published": ("Published", "check", "ok"),
+    "unpublished": ("Unpublished", "minus", "muted"),
+  },
+  "trim": {
+    "unsure": ("Check the cut", "warn", "warn"),
+    "undone": ("Needs trim", "warn", "warn"),
+    "ready": ("Needs trim", "warn", "warn"),
+    "queued": ("Trim queued", "clock", ""),
+    "running": ("Trimming", "play", ""),
+    "failed": ("Trim failed", "error", "bad"),
+  },
+  "language": {
+    "sq": ("Albanian", "check", "muted"),
+    "other": ("Other language", "warn", "warn"),
+  },
+  "voice": {
+    "accepted": ("Confirmed", "check", "ok"),
+    "auto": ("Auto-confirmed", "check", "ok"),
+    "suggested": ("Needs review", "warn", "warn"),
+    "rejected": ("Rejected", "minus", "muted"),
+  },
+  "job": {
+    "running": ("Running", "play", ""),
+    "queued": ("Queued", "clock", ""),
+    "paused": ("Paused", "pause", "muted"),
+    "failed": ("Failed", "error", "bad"),
+    "done": ("Done", "check", "ok"),
+    "cancelled": ("Cancelled", "minus", "muted"),
+  },
+  "download": {
+    "downloaded": ("Downloaded", "check", "ok"),
+    "filed": ("Filed", "check", "ok"),
+    "missing": ("No direct video", "warn", "warn"),
+    "failed": ("Failed", "error", "bad"),
+    "skipped": ("Skipped", "minus", "muted"),
+  },
+  "window": {
+    "open": ("Open", "live", "ok"),
+    "closed": ("Closed", "minus", "muted"),
+    "paused": ("Paused", "pause", "muted"),
+  },
+  "source": {
+    "off": ("Off", "minus", "muted"),
+  },
+  "archive": {
+    "have": ("Owned", "check", "muted"),
+    "queued": ("Queued", "clock", ""),
+    "missing": ("No direct video", "warn", "warn"),
+    "available": ("Available", "minus", "muted"),
+    "none": ("No source", "minus", "muted"),
+    "unmatched": ("No match", "warn", "warn"),
+  },
+} -%}
+
+{% macro status(domain, value, word=none) -%}
+{%- set s = states[domain].get(value, ("Unknown", "minus", "muted")) -%}
+<span class="status {{ s[2] }}">{{ icon(s[1]) }}{{ word or s[0] }}</span>
+{%- endmacro %}
+
+{#- The page's title. kicker: small text above it, a link when kicker_url is set.
+    Call it with a block for what stands on the right. -#}
+{% macro heading(title, kicker=none, kicker_url=none, sq=false) %}
+<div class="mast">
+  <div class="grow">
+    {% if kicker %}<div class="eyebrow">{% if kicker_url %}<a href="{{ kicker_url }}">{{ icon("back") }} {{ kicker }}</a>{% else %}{{ kicker }}{% endif %}</div>{% endif %}
+    <h1{% if sq %} lang="sq"{% endif %}>{{ title }}</h1>
+  </div>
+  {% if caller %}<div class="mast-side">{{ caller() }}</div>{% endif %}
+</div>
+{% endmacro %}
+
+{% macro section_head(title, url=none, link=none, id=none) %}
+<div class="section-head"{% if id %} id="{{ id }}"{% endif %}><h2>{{ title }}</h2>{% if url %}<a href="{{ url }}">{{ link }} {{ icon("next") }}</a>{% endif %}</div>
+{% endmacro %}
+
+{% macro flash(text, error=false) %}
+<div class="flash {{ 'bad' if error else 'ok' }}" role="{{ 'alert' if error else 'status' }}">{{ icon("error" if error else "check") }}<span>{{ text }}</span></div>
+{% endmacro %}
+
+{#- Links between pages that share one navigation entry: (label, address) pairs. folds: on a
+    phone only the current one shows, with the others behind it. -#}
+{% macro tabs(pages, current, label="Pages", folds=false) %}
+{% if folds %}
+<details class="tab-menu"><summary>{% for name, url in pages if url == current %}{{ name }}{% else %}{{ label }}{% endfor %}</summary>
+  <nav aria-label="{{ label }}">{% for name, url in pages if url != current %}<a href="{{ url }}">{{ name }}</a>{% endfor %}</nav>
+</details>
+{% endif %}
+<nav class="tabs{{ ' folds' if folds }}" aria-label="{{ label }}">
+  {% for name, url in pages %}<a href="{{ url }}"{% if url == current %} aria-current="page"{% endif %}>{{ name }}</a>{% endfor %}
+</nav>
+{% endmacro %}
+
+{#- Moves through a list (listing.Page) of what (one of them). bottom: leave it out when there's one page. -#}
+{% macro pager(p, what, bottom=false, many=none) %}
+{% if p.last > 1 or not bottom %}
+<nav class="pager" aria-label="{{ 'Pages, below the list' if bottom else 'Pages' }}">
+  <span class="muted">{% if p.total %}{{ p.start }}–{{ p.end }} of {{ p.total }} {{ what if p.total == 1 else many or what ~ "s" }}{% endif %}</span>
+  {% if p.last > 1 %}
+  <span class="actions">
+    {% if p.previous %}<a class="button" rel="prev" href="{{ p.previous }}">Previous</a>{% else %}<button type="button" disabled>Previous</button>{% endif %}
+    {% if p.next %}<a class="button" rel="next" href="{{ p.next }}">Next {{ icon("next") }}</a>{% else %}<button type="button" disabled>Next</button>{% endif %}
+  </span>
+  {% endif %}
+</nav>
+{% endif %}
+{% endmacro %}
+
+{#- How far a review queue is, and the way to its neighbours (place: ReviewQueue.place). -#}
+{% macro steps(place) %}
+{% if place.left is not none %}
+<nav class="steps" aria-label="Review queue">
+  <span class="muted">{{ place.left }} left</span>
+  {% if place.previous %}<a class="button" rel="prev" data-key="k" href="{{ place.previous }}">Previous</a>{% else %}<button type="button" disabled>Previous</button>{% endif %}
+  {% if place.next %}<a class="button" rel="next" data-key="j" href="{{ place.next }}">Next {{ icon("next") }}</a>{% else %}<button type="button" disabled>Next</button>{% endif %}
+</nav>
+{% endif %}
+{% endmacro %}
+
+{#- What a decision on an item carries: where it was opened from, the item after it, and
+    whether it still waited. field: the name its path uses for the way back. -#}
+{% macro decision(place, origin, field="back_to") %}
+<input type="hidden" name="{{ field }}" value="{{ origin }}"><input type="hidden" name="then" value="{{ place.then }}">
+{%- if place.waits %}<input type="hidden" name="was" value="waiting">{% endif %}
+{% endmacro %}
+
+{#- Search, filters and sort above a list; a block holds the ui.select fields. q: none for
+    a list without search. name: when the page has two lists that are searched. -#}
+{% macro filter_bar(action, q, placeholder="", clear=none, name="q") %}
+<form class="toolbar" method="get" action="{{ action }}" role="search">
+  {% if q is not none %}<div class="find">{{ icon("search") }}<input type="search" name="{{ name }}" value="{{ q }}" aria-label="{{ placeholder }}" placeholder="{{ placeholder }}"{% if name == "q" %} data-find{% endif %}></div>{% endif %}
+  {% if caller %}{{ caller() }}{% endif %}
+  <button>Apply</button>
+  {% if clear %}<a class="button plain" href="{{ clear }}">Clear filters</a>{% endif %}
+</form>
+{% endmacro %}
+
+{#- The page's other settings, which a filter form carries along. -#}
+{% macro keep(params, names) %}
+{% for k in names if params.get(k) %}<input type="hidden" name="{{ k }}" value="{{ params[k] }}">{% endfor %}
+{% endmacro %}
+
+{#- Where an action returns to. -#}
+{% macro back_to(url) -%}
+<input type="hidden" name="back_to" value="{{ url }}">
+{%- endmacro %}
+
+{#- options: (value, label) pairs. -#}
+{% macro select(name, label, options, chosen) %}
+<select name="{{ name }}" aria-label="{{ label }}">
+  {% for value, text in options %}<option value="{{ value }}"{{ ' selected' if value == chosen }}>{{ text }}</option>{% endfor %}
+</select>
+{% endmacro %}
+
+{% macro cover(url, big=false) -%}
+{%- set size = "cover big" if big else "cover" -%}
+{%- if url -%}<img class="{{ size }}" src="{{ url }}" alt=""{% if not big %} loading="lazy" width="36" height="54"{% endif %}>
+{%- else -%}<span class="{{ size }} none">{{ icon("catalog") }}</span>{%- endif -%}
+{%- endmacro %}
+
+{#- When something starts, the hour first, with a line below it: its end or length, and
+    the day unless it's today. at: from when(). -#}
+{% macro slot_time(at, below="") %}
+<div class="slot-time"><time>{{ at[-5:] }}</time>{% if below %}<small>{{ below }}</small>{% endif %}{% if at | length > 5 %}<small>{{ at[:-6] }}</small>{% endif %}</div>
+{% endmacro %}
+
+{% macro portrait(photo) -%}
+{%- if photo -%}<img class="portrait" src="/archive/file/{{ photo | urlencode }}" alt="" loading="lazy" width="40" height="40">
+{%- else -%}<span class="portrait none">{{ icon("voices") }}</span>{%- endif -%}
+{%- endmacro %}
+
+{#- A cover beside a title and a second line. url: the title links there. -#}
+{% macro media(title, second="", poster=none, url=none, sq=true) %}
+<div class="media">{{ cover(poster) }}
+  <div class="grow">
+    {% if url %}<a class="name" href="{{ url }}"{% if sq %} lang="sq"{% endif %}>{{ title }}</a>{% else %}<strong class="name"{% if sq %} lang="sq"{% endif %}>{{ title }}</strong>{% endif %}
+    {% if second %}<small>{{ second }}</small>{% endif %}
+    {% if caller %}{{ caller() }}{% endif %}
+  </div>
+</div>
+{% endmacro %}
+
+{#- Attributes for a form or a button whose action needs a second look; app.js asks. -#}
+{% macro confirm(question, button) -%}
+data-confirm="{{ question }}" data-confirm-button="{{ button }}"
+{%- endmacro %}
+
+{% macro details(title, open=false, id=none) %}
+<details class="more"{% if id %} id="{{ id }}"{% endif %}{{ ' open' if open }}><summary>{{ title }}</summary><div class="inside">{{ caller() }}</div></details>
+{% endmacro %}

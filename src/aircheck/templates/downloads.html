@@ -1,53 +1,140 @@
 {% extends "base.html" %}
 {% block title %}Downloads{% endblock %}
+{#- The first line of an error; the rest is in the details. -#}
+{% macro first_line(error) %}{{ (error | scrub).strip().split("\n")[0] | truncate(160) }}{% endmacro %}
 {% block body %}
-<h1>Downloads and jobs</h1>
-<p class="sub">Downloads run between 01:00 and 07:00. Filing, renaming and ingest run right away.</p>
-<div class="row" style="margin-bottom:12px">
-  <div class="grow">{% if paused %}<b class="h-bad">Downloads are paused.</b> Nothing downloads until you resume; a stopped download carries on where it left off.{% endif %}</div>
-  <div class="actions">
-    {% if paused %}<form class="inline" method="post" action="/downloads/resume"><button>Resume downloads</button></form>
-    {% else %}<form class="inline" method="post" action="/downloads/pause"><button>Pause downloads</button></form>{% endif %}
-    <form class="inline" method="post" action="/downloads/now"><button title="Run every queued download now, outside the night window">Download all now</button></form>
-  </div>
-</div>
-<div class="card list">
-{% for i in items %}{% set j = i.j %}
-  <div class="row">
-    <div class="grow">
-      <div class="title">{{ i.what }}</div>
-      <div class="muted small">
-        {{ j.type }} ·
-        {% if j.status == 'running' %}<b>running</b>{% if i.progress %} · {{ i.progress }} so far{% endif %}
-        {% elif j.status == 'failed' %}<span class="h-bad">failed after {{ j.attempts }} tries</span>
-        {% elif paused and j.type == 'fetch' %}paused
-        {% else %}queued{% if j.run_after > now_ts %} for {{ when(j.run_after) }}{% endif %}{% if j.attempts %} · retry {{ j.attempts }}{% endif %}{% endif %}
-        {% if j.url %} · <a href="{{ j.url }}" target="_blank" rel="noopener">post</a>{% endif %}
-      </div>
-      {% if j.last_error and j.status != 'running' %}<div class="small h-bad" style="margin-top:4px;overflow-wrap:anywhere">{{ j.last_error[-300:] }}</div>{% endif %}
-    </div>
-    {% if j.status != 'running' %}
-    <div class="actions">
-      {% if j.status == 'failed' %}<form class="inline" method="post" action="/jobs/{{ j.id }}/retry"><button>Retry</button></form>{% endif %}
-      {% if j.status == 'queued' and j.type == 'fetch' %}<form class="inline" method="post" action="/jobs/{{ j.id }}/now"><button>Download now</button></form>{% endif %}
-      <form class="inline" method="post" action="/jobs/{{ j.id }}/cancel"><button>Cancel</button></form>
-    </div>
-    {% endif %}
-  </div>
-{% else %}
-  <div class="empty">Nothing queued.</div>
-{% endfor %}
-</div>
+{% call ui.heading("Downloads", "Acquisition") %}
+{% if paused %}<form method="post" action="/downloads/resume">{{ ui.back_to(here) }}<button class="primary">{{ ui.icon("play") }}Resume downloads</button></form>
+{% else %}<form method="post" action="/downloads/pause"{% if downloading %} {{ ui.confirm("Pause downloads? The current transfer will stop.", "Pause downloads") }}{% endif %}>{{ ui.back_to(here) }}<button>{{ ui.icon("pause") }}Pause downloads</button></form>{% endif %}
+{% endcall %}
+{% if paused %}<div class="flash warn">{{ ui.icon("pause") }}<span><strong>Downloads are paused.</strong> Nothing downloads until you resume. A stopped download carries on where it left off.</span></div>{% endif %}
 
-<h2>Recently finished</h2>
-<div class="card list">
-{% for i in recent %}
-  <div class="row"><div class="grow">
-    <div>{{ i.what }}</div>
-    <div class="muted small">{{ i.j.type }} · {{ i.j.status }} · {{ when(i.j.updated_at) }}</div>
-  </div></div>
-{% else %}
-  <div class="empty">Nothing yet.</div>
-{% endfor %}
+<section class="panel" id="now" aria-label="Now">
+  <div id="live">{% include "tracker_live.html" %}</div>
+  <div role="status">
+    <p id="live-stopped" hidden>Updates stopped. <button type="button">Retry</button></p>
+    <p id="live-changed" hidden>The queue has changed. <a href="{{ here }}">Refresh</a></p>
+  </div>
+  <form class="actions" method="post" action="/downloads/now" {{ ui.confirm("Start all " ~ waiting ~ " queued downloads now, outside the usual schedule?", "Download all now") }}>{{ ui.back_to(here) }}
+    <button{{ " disabled" if not waiting }}>Download all now</button>{% if not waiting %}<small>No downloads are queued.</small>{% endif %}
+  </form>
+  <noscript><a href="{{ here }}">Refresh</a></noscript>
+</section>
+
+<section class="section" id="queue">
+  {{ ui.section_head("Job queue") }}
+  {{ ui.tabs(tabs, tab, "Job status") }}
+  {% call ui.filter_bar("/downloads#queue", q, "Search jobs", clear if q or type) %}
+    {{ ui.keep(request.query_params, ("status", "history_q", "result", "history_sort")) }}
+    {{ ui.select("type", "Kind of job", types.items(), type) }}
+    {{ ui.select("sort", "Sort by", sorts.items(), sort) }}
+  {% endcall %}
+  {% if jobs %}
+  {{ ui.pager(pages, "job") }}
+  {% for x in jobs %}{% set j = x.j %}
+  <div class="item tall job" id="job-{{ j.id }}">
+    <div class="grow">
+      <strong>{{ x.what }}</strong>
+      <small>
+        {%- if j.status == "running" %}{% if j.started_at %}Started at {{ when(j.started_at) }}{% endif %}
+        {%- elif j.status == "failed" %}{{ when(j.updated_at) }}{% if j.attempts %} · {{ j.attempts }} attempt{{ "s" if j.attempts != 1 }}{% endif %}
+        {%- elif j.status == "queued" %}{% if x.repeats %}Next run {{ when(j.run_after) }}{% elif j.run_after > now_ts %}For {{ when(j.run_after) }}{% else %}Waiting its turn{% endif %}{% if j.attempts %} · {{ j.attempts }} attempt{{ "s" if j.attempts != 1 }} so far{% endif %}
+        {%- else %}{{ when(j.updated_at) }}{% endif -%}
+      </small>
+      {% if j.last_error and j.status in ("failed", "queued") %}<small class="{{ 'bad' if j.status == 'failed' else 'warn' }}">{{ first_line(j.last_error) }}</small>{% endif %}
+      {% if j.url or j.last_error %}
+      <details><summary>Show details</summary>
+        <small>{% if j.started_at %}Last started at {{ when(j.started_at) }}{% else %}Not started yet{% endif %}{% if j.url %} · <a href="{{ j.url }}" target="_blank" rel="noopener">Open post</a>{% endif %}</small>
+        {% if j.last_error %}<pre class="log">{{ j.last_error | scrub }}</pre>{% endif %}
+      </details>
+      {% endif %}
+    </div>
+    {% if j.status == "running" %}{{ ui.status("job", "running", x.kind[1] ~ (" " ~ x.progress if x.progress else "")) }}
+    {% else %}{{ ui.status("job", "paused" if paused and j.type == "fetch" and j.status == "queued" else j.status) }}{% endif %}
+    <div class="actions">
+      {% if j.status == "failed" %}<form method="post" action="/jobs/{{ j.id }}/retry">{{ ui.back_to(here) }}<button>Retry<span class="aloud"> {{ x.what }}</span></button></form>{% endif %}
+      {% if j.status == "queued" and j.type == "fetch" %}<form method="post" action="/jobs/{{ j.id }}/now">{{ ui.back_to(here) }}<button>Download now<span class="aloud">: {{ x.what }}</span></button></form>{% endif %}
+      {% if j.status == "failed" or j.status == "queued" and not x.repeats %}<form method="post" action="/jobs/{{ j.id }}/cancel">{{ ui.back_to(here) }}<button>Cancel<span class="aloud"> {{ x.what }}</span></button></form>{% endif %}
+      {% if j.status == "running" and j.type in ("publish", "publish_upload") %}<a class="button" href="/publish">Open Publish {{ ui.icon("next") }}</a>{% endif %}
+    </div>
+  </div>
+  {% endfor %}
+  {{ ui.pager(pages, "job", bottom=true) }}
+  {% else %}
+  <p class="empty">{% if q %}No results for “{{ q }}”.{% else %}No jobs in this queue.{% endif %}</p>
+  {% endif %}
+</section>
+
+<div class="section">
+{% call ui.details("Download history", open=history_open, id="history") %}
+  {% call ui.filter_bar("/downloads#history", history_q, "Search downloaded films", history_clear if history_q or result != "all", name="history_q") %}
+    {{ ui.keep(request.query_params, ("status", "type", "q", "sort")) }}
+    {{ ui.select("result", "Result", results.items(), result) }}
+    {{ ui.select("history_sort", "Sort by", history_sorts.items(), history_sort) }}
+  {% endcall %}
+  {% if history %}
+  {{ ui.pager(history_pages, "download") }}
+  <table class="table history">
+    <thead><tr><th scope="col">Film</th><th scope="col">Size</th><th scope="col">Speed</th><th scope="col">Finished</th><th scope="col">Result</th></tr></thead>
+    <tbody>
+    {% for h in history %}
+    <tr>
+      <td>{% if h.copy_id %}<a class="name" href="/copies/{{ h.copy_id }}?back_to={{ here | urlencode }}">{{ h.name }}</a>{% else %}<strong>{{ h.name }}</strong>{% endif %}{% if h.dub %}<small>{{ h.dub }}</small>{% endif %}
+        {% if h.error %}<details><summary>Show details</summary><pre class="log">{{ h.error | scrub }}</pre></details>{% endif %}</td>
+      <td>{{ h.bytes | size }}</td>
+      <td>{{ h.rate | rate }}{% if h.seconds %}<small>{{ h.seconds | span }}</small>{% endif %}</td>
+      <td>{{ when(h.at) }}</td>
+      <td>{{ ui.status("download", h.result) }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {{ ui.pager(history_pages, "download", bottom=true) }}
+  {% else %}
+  <p class="empty">{% if history_q %}No results for “{{ history_q }}”.{% elif result != "all" %}No downloads ended this way.{% else %}No downloads yet.{% endif %}</p>
+  {% endif %}
+{% endcall %}
 </div>
+<script type="module">
+// Renews what's under Now every four seconds while the page is on screen, and less often
+// when that fails. The old numbers stay until new ones arrive.
+const live = document.getElementById('live');
+const stopped = document.getElementById('live-stopped');
+const changed = document.getElementById('live-changed');
+const stage = () => live.querySelector('[data-stage]')?.dataset.stage;
+const before = stage();
+let failures = 0;
+let timer;
+let asking = false;
+
+async function renew() {
+  clearTimeout(timer);
+  if (document.hidden || asking) return; // coming back to the page starts it again
+  asking = true;
+  try {
+    const r = await fetch('/tracker/live', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    if (!r.ok) throw new Error(r.status);
+    show(await r.text());
+    failures = 0;
+  } catch {
+    failures += 1;
+  }
+  asking = false;
+  stopped.hidden = !failures;
+  timer = setTimeout(renew, [4000, 15000, 60000][Math.min(failures, 2)]);
+}
+function show(html) {
+  const picked = getSelection();
+  if (!picked.isCollapsed && live.contains(picked.anchorNode)) return; // text being copied
+  const open = [...live.querySelectorAll('details[open]')].map((d) => d.id);
+  const focused = live.contains(document.activeElement) ? document.activeElement.id : '';
+  live.innerHTML = html;
+  for (const id of open) document.getElementById(id)?.setAttribute('open', '');
+  if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+  if (stage() !== before) changed.hidden = false;
+}
+stopped.querySelector('button').addEventListener('click', renew);
+document.addEventListener('visibilitychange', renew);
+timer = setTimeout(renew, 4000);
+</script>
 {% endblock %}

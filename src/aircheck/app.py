@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from . import __version__, db, jellyfin, jobs, services, storage, web, window
 from .config import Settings
@@ -116,6 +117,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.tmdb = client_from_settings(settings)
     app.state.refresh = lambda: jellyfin.refresh_library(settings)
     app.include_router(web.router)
+    app.mount("/static", StaticFiles(directory=web.STATIC_DIR), name="static")
 
     @app.get("/health")
     def health() -> JSONResponse:

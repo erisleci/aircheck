@@ -1,44 +1,40 @@
 {% extends "base.html" %}
 {% block title %}Missing{% endblock %}
-{% macro row(x, kind) %}{% set r = x.r %}
-  <div class="row">
-    <div class="grow">
-      <div class="title">{{ r.t_sq or r.title_sq or r.t_en or r.title_en }}{% if r.t_year or r.year %} <span class="muted">({{ r.t_year or r.year }})</span>{% endif %}</div>
-      <div class="muted small">{% if (r.t_sq or r.title_sq) and (r.t_en or r.title_en) %}{{ r.t_en or r.title_en }} · {% endif %}{{ r.site }}{% if r.dub_label %} · {{ r.dub_label }}{% endif %}
-        · <a href="{{ r.url }}" target="_blank" rel="noopener">post</a>
-        {% if x.owned %} · you have: {{ x.owned|join(', ') }}{% endif %}</div>
-    </div>
-    <div class="actions">
-      {% if kind == 'unknown' %}
-      <form class="inline" method="post" action="/copies/{{ x.unknown_copy }}/label">
-        <input type="hidden" name="label" value="{{ r.dub_label }}">
-        <input type="hidden" name="next" value="/missing">
-        <button title="Set your copy's dub to {{ r.dub_label }}">My copy is this dub</button>
-      </form>
-      <a class="btn" href="/copies/{{ x.unknown_copy }}">Your copy</a>
-      {% endif %}
-      {% if r.site in fetchable %}<form class="inline" method="post" action="/site/{{ r.id }}/retry"><button>Try again</button></form>{% endif %}
-    </div>
-  </div>
-{% endmacro %}
 {% block body %}
-<h1>Missing</h1>
-<p class="sub">Wanted films whose post has no video the app can download: only a hosted player, a deleted file, or a site the app can't download from yet. Grab them by hand and drop the file in the inbox.</p>
-
-<h2>Not in the library <span class="badge">{{ sections.none|length }}</span></h2>
-<div class="card list">
-{% for x in sections.none %}{{ row(x, 'none') }}{% else %}<div class="empty">Nothing here.</div>{% endfor %}
+{{ ui.heading("Wanted", "Acquisition") }}
+<p class="lead">Wanted films whose post has no video the app can download.</p>
+{% call ui.filter_bar("/missing", q, "Search film titles", "/missing" if q or group != "all") %}
+  {{ ui.select("group", "Group", groups.items(), group) }}
+  {{ ui.select("sort", "Sort by", sorts.items(), sort) }}
+{% endcall %}
+{% call ui.details("Manual import") %}<p>A post here has only a hosted player, a deleted file, or a site the app can't download from. Get the film by hand and put the file in the inbox: it is matched, checked and filed like any other.</p>{% endcall %}
+{% if rows %}
+{{ ui.pager(pages, "film") }}
+{% for x in rows %}{% set r = x.r %}
+{% if loop.first or x.group != loop.previtem.group %}
+<div class="group-head">{{ ui.section_head(names[x.group]) }}
+{% if x.group == "unknown" %}<p class="lead">You have a copy whose dub studio isn't known, so it may already be this dub.</p>{% elif x.group == "other" %}<p class="lead">You have another dub. Every studio's dub is kept, so these are still wanted.</p>{% endif %}</div>
+{% endif %}
+<div class="item tall">
+  <div class="grow">
+    <strong lang="sq">{{ x.name }}</strong>
+    <small>{{ [x.en if x.en != x.name, x.year, r.dub_label] | select | join(" · ") }}</small>
+    <small><a href="{{ r.url }}" target="_blank" rel="noopener">Post on {{ r.site }}</a>{% if x.owned %} · You have {{ x.owned | join(", ") }}{% endif %}</small>
+  </div>
+  <div class="actions">
+    {% if x.group == "unknown" %}
+    <form method="post" action="/copies/{{ x.unknown_copy }}/label">
+      <input type="hidden" name="label" value="{{ r.dub_label }}"><input type="hidden" name="next" value="{{ pages.here }}">
+      <button title="Set your copy's dub to {{ r.dub_label }}">My copy is this dub<span class="aloud">: {{ x.name }}, {{ r.dub_label }}</span></button>
+    </form>
+    <a class="button" href="/copies/{{ x.unknown_copy }}?back_to={{ pages.here | urlencode }}">Open copy<span class="aloud"> of {{ x.name }}</span></a>
+    {% endif %}
+    {% if r.site in fetchable %}<form method="post" action="/site/{{ r.id }}/retry">{{ ui.back_to(pages.here) }}<button>Try again<span class="aloud">: {{ x.name }}</span></button></form>{% endif %}
+  </div>
 </div>
-
-<h2>You have a copy, dub unknown <span class="badge">{{ sections.unknown|length }}</span></h2>
-<p class="sub">Your copy's dub studio isn't known, so it may already be this dub. If it is, say so and the post drops off.</p>
-<div class="card list">
-{% for x in sections.unknown %}{{ row(x, 'unknown') }}{% else %}<div class="empty">Nothing here.</div>{% endfor %}
-</div>
-
-<h2>You have another dub <span class="badge">{{ sections.other|length }}</span></h2>
-<p class="sub">Every dub studio is archived, so these dubs are still wanted.</p>
-<div class="card list">
-{% for x in sections.other %}{{ row(x, 'other') }}{% else %}<div class="empty">Nothing here.</div>{% endfor %}
-</div>
+{% endfor %}
+{{ ui.pager(pages, "film", bottom=true) }}
+{% else %}
+<p class="empty">{% if q %}No results for “{{ q }}”.{% elif group != "all" %}No films in this group.{% else %}No missing films.{% endif %}</p>
+{% endif %}
 {% endblock %}

@@ -1,43 +1,34 @@
 {% extends "base.html" %}
 {% block title %}Archive{% endblock %}
+{% macro studio(d) %}{{ d.studio or "Unknown studio" }}{{ " (from the voices)" if d.studio_source == "cast" }}{% endmacro %}
 {% block body %}
-<h1>Archive</h1>
-<p class="sub">Known dubs from imported reference catalogs, and where each stands in the library.
-  {% if series %}{{ series }} series are in the archive too; they wait for series support.{% endif %}</p>
-<form class="search" method="get">
-  <input type="hidden" name="show" value="{{ show }}">
-  <input type="hidden" name="kind" value="{{ kind }}">
-  <input type="search" name="q" value="{{ q }}" placeholder="Search by Albanian or English title">
-  <button>Search</button>
-</form>
-<div class="filters">
-  {% for key, label in filters.items() %}
-  <a class="{{ 'on' if show == key }}" href="?{{ {'show': key, 'kind': kind, 'q': q}|urlencode }}">{{ label }}{% if key in tally %} · {{ tally[key] }}{% endif %}</a>
+{{ ui.heading("Archive", "Library") }}
+<p class="lead">The known dubs from imported reference catalogs, and where each stands here.{% if show == "wanted" %} This list has the animated films from before {{ cutoff }} that no site we watch has.{% endif %}{% if series %} {{ series }} series are in the archive too, but aren't listed yet.{% endif %}</p>
+{% call ui.filter_bar("/archive", q, "Search film titles", "/archive" if filtered) %}
+  {{ ui.select("show", "Standing", states.items(), show) }}
+  {{ ui.select("kind", "Animation", kinds.items(), kind) }}
+  {{ ui.select("sort", "Sort by", sorts.items(), sort) }}
+{% endcall %}
+{% if rows %}
+{{ ui.pager(pages, "film") }}
+<table class="table archive">
+  <thead><tr><th scope="col">Film</th><th scope="col">Year</th><th scope="col">Dub studios</th><th scope="col">Standing</th></tr></thead>
+  <tbody>
+  {% for x in rows %}{% set r = x.r %}{% set name = r.title_sq or r.title_en %}
+  <tr>
+    <td>{{ ui.media(name, [r.title_en if r.title_en != name, r.original_title if r.original_title not in (r.title_en, name)] | select | join(" · "), x.poster, "/archive/" ~ r.id ~ "?back_to=" ~ (here | urlencode), sq=r.title_sq) }}</td>
+    <td>{{ x.year or "" }}</td>
+    <td>{% for dd in x.dubs %}{{ dd.d.studio or "Unknown studio" }}{{ ", " if not loop.last }}{% endfor %}
+      <details><summary>Dub details<span class="aloud"> of {{ name }}</span></summary>
+        {% for dd in x.dubs %}<small>{{ studio(dd.d) }}{% if dd.state %} · {{ "Owned" if dd.state == "have" else "Queued" }}{% endif %} · {{ dd.sources | join(", ") }}</small>{% else %}<small>{{ x.refs | map(attribute="source") | join(", ") }}</small>{% endfor %}
+      </details></td>
+    <td>{{ ui.status("archive", x.state) }}{% if x.state == "unmatched" %}<small><a href="/match/ref/{{ r.id }}?back_to={{ here | urlencode }}">Find film<span class="aloud"> for {{ name }}</span></a></small>{% endif %}</td>
+  </tr>
   {% endfor %}
-</div>
-<div class="filters">
-  {% for key, label in [('animated', 'Animated'), ('live', 'Live action'), ('both', 'Both')] %}
-  <a class="{{ 'on' if kind == key }}" href="?{{ {'show': show, 'kind': key, 'q': q}|urlencode }}">{{ label }}</a>
-  {% endfor %}
-</div>
-{% if show == 'wanted' %}<p class="muted small" style="margin-top:-6px">Animated films before {{ cutoff }} that no site we watch has: find them elsewhere (YouTube, TV, a friend's DVD) and drop them in the inbox.</p>{% endif %}
-<div class="card list">
-{% for x in rows %}{% set r = x.r %}
-  <div class="row">
-    {% if x.poster %}<img class="poster" src="{{ x.poster }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
-    <div class="grow">
-      <div class="title"><a href="/archive/{{ r.id }}">{{ r.title_sq or r.title_en }}</a>{% if x.year %} <span class="muted">({{ x.year }})</span>{% endif %}</div>
-      <div class="muted small">{{ r.title_en }}{% if r.original_title and r.original_title != r.title_en %} · {{ r.original_title }}{% endif %}</div>
-      <div class="chips">
-        <span class="chip st-{{ x.state }}">{{ states[x.state] }}</span>
-        {% for dd in x.dubs %}<span class="chip" title="{{ dd.sources|join(', ') }}">{{ dd.d.studio or 'studio unknown' }}{% if dd.d.studio_source == 'cast' %}?{% endif %}{% if dd.state %} · <span class="st-{{ dd.state }}">{{ 'have' if dd.state == 'have' else 'queued' }}</span>{% endif %}</span>{% endfor %}
-        <span class="chip muted">{{ x.refs|map(attribute='source')|join(' + ') }}</span>
-      </div>
-    </div>
-  </div>
+  </tbody>
+</table>
+{{ ui.pager(pages, "film", bottom=true) }}
 {% else %}
-  <div class="empty">{% if tally.values()|sum == 0 %}Nothing imported yet. Run <code>docker exec aircheck aircheck archive import</code>.{% else %}Nothing here.{% endif %}</div>
-{% endfor %}
-</div>
-<p class="muted small">A studio with "?" was inferred from the voices: the archive didn't name it.</p>
+<p class="empty">{% if not imported %}No archive films yet. Run <code>{{ app_name | lower }} archive import</code>.{% elif q %}No results for “{{ q }}”.{% else %}No films match these filters.{% endif %}</p>
+{% endif %}
 {% endblock %}

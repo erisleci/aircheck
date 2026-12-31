@@ -1,58 +1,56 @@
 {% extends "base.html" %}
 {% block title %}Trim{% endblock %}
 {% block body %}
-<h1>Trim</h1>
-<p class="sub">TV recordings still have the padding on both ends: the end of the programme before, ads, the start of the next one.
-  Pick where the film or episode starts and ends, and a trim job cuts it without re-encoding. The untrimmed file goes to trash.
-  They're watchable as they are while they wait.</p>
-<div class="card list">
-{% for it in items %}{% set c = it.c %}
-  <div class="row">
-    {% if c.poster_url %}<img class="poster" src="{{ c.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
-    <div class="grow">
-      <div class="title"><a href="/copies/{{ c.id }}">{{ it.name }}</a>{% if c.t_year %} <span class="muted">({{ c.t_year }})</span>{% endif %}</div>
-      <div class="small muted">{{ c.duration_s | duration }} recorded{% if it.rec %} · slot {{ (it.rec.end - it.rec.start) | span }} on {{ it.rec.channel }}, {{ when(it.rec.start) }}{% endif %}{% if c.title_id is none %} · unsorted{% endif %}</div>
-      {% if it.auto and it.auto.status == 'unsure' and not it.job %}<div class="small muted">Auto-trim left it: {{ it.auto.detail }}{% if it.auto.start_s is not none and it.auto.end_s is not none %} (its guess, {{ it.auto.start_s | clock }} to {{ it.auto.end_s | clock }}, is filled in){% endif %}.</div>{% endif %}
-      {% if it.auto and it.auto.status == 'undone' %}<div class="small muted">An automatic trim was undone; trim it by hand.</div>{% endif %}
-      {% if it.job %}<div class="chips">
-        {% if it.job.status == 'failed' %}<span class="chip h-bad" title="{{ it.job.last_error }}">trim failed: {{ (it.job.last_error or '')[:120] }}</span>
-        {% else %}<span class="chip st-queued">{{ 'auto-' if it.job_payload.auto }}trim {{ 'running' if it.job.status == 'running' else 'queued' }}: {{ it.job_payload.start_s | clock }} to {{ it.job_payload.end_s | clock }}</span>{% endif %}
-      </div>{% endif %}
-    </div>
-    <div class="actions">
-      <a class="btn" href="/trim/{{ c.id }}">{{ 'Change' if it.job else 'Trim' }}</a>
-    </div>
+{% call ui.heading("Trim", "Review") %}{% if first %}<div class="actions"><span>{{ left }} left</span><a class="button strong" href="{{ first }}">Start review</a></div>{% endif %}{% endcall %}
+{{ ui.tabs((("Pending" ~ (" · " ~ counts.trim if counts.trim else ""), "/trim"), ("Trimmed automatically" ~ (" · " ~ n_auto if n_auto else ""), "/trim?tab=automatic")), "/trim?tab=automatic" if tab == "automatic" else "/trim", "Trim lists") }}
+{% call ui.filter_bar("/trim", q, "Search recordings", ("/trim?tab=automatic" if tab == "automatic" else "/trim") if filtered) %}
+  {% if tab == "automatic" %}<input type="hidden" name="tab" value="automatic">
+  {% else %}
+  {{ ui.select("state", "Status", states.items(), state) }}
+  {{ ui.select("sort", "Sort by", sorts.items(), sort) }}
+  {% endif %}
+{% endcall %}
+{% if rows %}{{ ui.pager(pages, "recording") }}{% endif %}
+{% if tab == "automatic" %}
+{% for x in rows %}{% set a = x.a %}
+<div class="slot cut" id="item-{{ a.copy_id }}">
+  <div class="ends">
+    <img src="/copies/{{ a.copy_id }}/frame?t=1" alt="First second kept" loading="lazy">
+    <img src="/copies/{{ a.copy_id }}/frame?t={{ [a.duration_s - 1, 0] | max }}" alt="Last second kept" loading="lazy">
   </div>
+  <div class="grow">
+    <a class="name" href="/copies/{{ a.copy_id }}?back_to={{ here | urlencode }}"{% if a.title_sq %} lang="sq"{% endif %}>{{ x.name }}</a>{% if a.t_year %} <span class="muted">({{ a.t_year }})</span>{% endif %}
+    <small>Kept {{ a.start_s | clock }} to {{ a.end_s | clock }} · {{ a.duration_s | duration }} · {{ when(a.created_at) }}</small>
+    {% if a.health == "suspect" %}{{ ui.status("health", "suspect") }}{% endif %}
+    <details><summary>Trim details</summary><small>{{ a.detail }}</small></details>
+  </div>
+  <div class="actions">
+    <form method="post" action="/trim/{{ a.copy_id }}/undo" {{ ui.confirm("Replace the cut of " ~ x.name ~ " with the original? You’ll need to trim it by hand.", "Restore original") }}><input type="hidden" name="back_to" value="{{ here }}"><button data-busy="Restoring…">Undo automatic trim<span class="aloud"> of {{ x.name }}</span></button></form>
+  </div>
+</div>
 {% else %}
-  <div class="empty">Nothing to trim.</div>
+<p class="empty">{% if q %}No results for “{{ q }}”.{% else %}No automatic trims in the last {{ days }} days.{% endif %}</p>
 {% endfor %}
-</div>
-
-{% if recent %}
-<h2>Trimmed automatically</h2>
-<p class="sub">Cut where the channel's idents (or the show's titles and credits) play, learned from the trims made by hand.
-  The first and last second of each are below; if one is wrong, undo it and trim it by hand.</p>
-<style>
-.ends { display: flex; gap: 6px; }
-.ends img { width: 160px; aspect-ratio: 16 / 9; object-fit: contain; background: #000; border-radius: 3px; }
-</style>
-<div class="card list">
-{% for it in recent %}{% set a = it.a %}
-  <div class="row">
-    <div class="grow">
-      <div class="title"><a href="/copies/{{ a.copy_id }}">{{ it.name }}</a>{% if a.t_year %} <span class="muted">({{ a.t_year }})</span>{% endif %}</div>
-      <div class="small muted">kept {{ a.start_s | clock }} to {{ a.end_s | clock }} of the recording ({{ a.duration_s | duration }}) · {{ when(a.created_at) }}{% if a.health == 'suspect' %} · <span class="chip h-bad">suspect</span>{% endif %}</div>
-      <div class="small muted">{{ a.detail }}</div>
-      <div class="ends">
-        <img src="/copies/{{ a.copy_id }}/frame?t=1" alt="first second" loading="lazy">
-        <img src="/copies/{{ a.copy_id }}/frame?t={{ [a.duration_s - 1, 0] | max }}" alt="last second" loading="lazy">
-      </div>
-    </div>
-    <div class="actions">
-      <form method="post" action="/trim/{{ a.copy_id }}/undo"><button>Undo</button></form>
-    </div>
+{% else %}
+{% for x in rows %}{% set c = x.c %}{% set why = x.auto.status if x.auto and x.auto.status in ("unsure", "undone") and x.state == "ready" else x.state %}
+<div class="item tall" id="item-{{ x.key }}">
+  <div class="grow">
+    {% call ui.media(x.name, [c.t_year, (c.duration_s | duration) ~ " recorded", (x.rec.channel | channel) ~ ", " ~ when(x.rec.start) if x.rec, "No film yet" if c.title_id is none] | select | join(" · "), c.poster_url, x.url, sq=c.title_sq) %}
+    {% if x.payload and x.state != "failed" %}<small>{{ "Automatic, " if x.payload.auto }}{{ x.payload.start_s | clock }} to {{ x.payload.end_s | clock }}</small>{% endif %}
+    {% if why in ("unsure", "undone", "failed") %}
+    <details><summary>Trim details</summary>
+      {% if why == "failed" %}<pre class="log">{{ x.job.last_error | scrub }}</pre>
+      {% elif why == "undone" %}<small>An automatic trim was undone. Trim it by hand.</small>
+      {% else %}<small>Auto-trim left it: {{ x.auto.detail }}.{% if x.auto.start_s is not none and x.auto.end_s is not none %} Its guess, {{ x.auto.start_s | clock }} to {{ x.auto.end_s | clock }}, is filled in.{% endif %}</small>{% endif %}
+    </details>
+    {% endif %}
+    {% endcall %}
   </div>
-{% endfor %}
+  <div class="actions">{{ ui.status("trim", why) }}<a class="button" href="{{ x.url }}">{{ "Change" if x.job else "Trim" }}<span class="aloud"> {{ x.name }}</span></a></div>
 </div>
+{% else %}
+<p class="empty">{% if q %}No results for “{{ q }}”.{% elif filtered %}No recordings in this state.{% else %}No recordings need trimming.{% endif %}</p>
+{% endfor %}
 {% endif %}
+{% if rows %}{{ ui.pager(pages, "recording", bottom=true) }}{% endif %}
 {% endblock %}

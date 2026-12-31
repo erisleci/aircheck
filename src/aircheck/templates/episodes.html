@@ -1,21 +1,30 @@
 {% extends "base.html" %}
 {% block title %}Episodes{% endblock %}
 {% block body %}
-<h1>Episodes to identify</h1>
-<p class="sub">Recordings of the shows you follow whose episode the guide didn't name, and whose audio doesn't match one we have.
-  Pick the episode from the frames, and the file moves into the show. Recordings of an episode you name are recognised by their audio from then on.</p>
-<div class="card list">
-{% for it in items %}{% set c = it.c %}
-  <div class="row">
-    {% if c.poster_url %}<img class="poster" src="{{ c.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
-    <div class="grow">
-      <div class="title">{{ it.name }}</div>
-      <div class="small muted">{% if it.rec %}{{ it.rec.channel }}, {{ when(it.rec.start) }} · {% endif %}{{ c.duration_s | duration }} recorded</div>
-    </div>
-    <div class="actions"><a class="btn primary" href="/episodes/{{ c.id }}">Identify</a></div>
+{% call ui.heading("Episodes", "Review") %}{% if first %}<div class="actions"><span>{{ pages.total }} left</span><a class="button strong" href="{{ first }}">Start review</a></div>{% endif %}{% endcall %}
+<p class="lead">Recordings whose episode the guide didn't name and whose sound matches none we have.</p>
+{% call ui.filter_bar("/episodes", q, "Search shows and files", "/episodes" if filtered) %}
+  <select name="show_id" aria-label="Show">
+    <option value="">All shows</option>
+    {% for id, name in shows %}<option value="{{ id }}"{{ ' selected' if id == show_id }}>{{ name }}</option>{% endfor %}
+  </select>
+  {{ ui.select("sort", "Sort by", sorts.items(), sort) }}
+{% endcall %}
+{% if rows %}
+{{ ui.pager(pages, "recording") }}
+{% for x in rows %}{% set c = x.c %}
+{% if sort == "show" and x.name != (loop.previtem.name if loop.previtem is defined) %}<div class="section">{{ ui.section_head(x.name) }}</div>{% endif %}
+<div class="item tall" id="item-{{ x.key }}">
+  <div class="grow">
+    {% call ui.media(x.name, [(x.rec.channel | channel) ~ ", " ~ when(x.rec.start) if x.rec, (c.duration_s | duration) ~ " recorded"] | select | join(" · "), c.poster_url, x.url, sq=c.title_sq) %}
+    <details><summary>Recording details</summary><small>{{ c.path.rsplit("/", 1)[-1] }}</small></details>
+    {% endcall %}
   </div>
-{% else %}
-  <div class="empty">Nothing waiting.</div>
-{% endfor %}
+  <a class="button" href="{{ x.url }}">Identify<span class="aloud"> {{ x.name }}{% if x.rec %}, {{ when(x.rec.start) }}{% endif %}</span></a>
 </div>
+{% endfor %}
+{{ ui.pager(pages, "recording", bottom=true) }}
+{% else %}
+<p class="empty">{% if q %}No results for “{{ q }}”.{% else %}No recordings need identifying.{% endif %}</p>
+{% endif %}
 {% endblock %}

@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}Overview{% endblock %}
+{% macro slot_name(r) %}<strong lang="sq">{{ r.title }}</strong>{% endmacro %}
+{% block body %}
+{% call ui.heading("Overview", today.strftime("%A · %-d %B")) %}Updated {{ today.strftime("%H:%M") }}{% endcall %}
+{#- In the phone's order. On a wide screen the .side parts float into the right column, so
+    each column stacks on its own. -#}
+<div class="overview">
+<section class="area-now" aria-label="Now">
+  {% for i in live %}{% set r = i.r %}
+  <a class="capture" href="/guide">
+    <span class="spread">{{ ui.status("recording", "recording") }}<span>{{ channel_names.get(r.channel, r.channel) }}</span></span>
+    <strong lang="sq">{{ r.title }}</strong>
+    <span class="muted">{% if r.title_en and r.title_en != r.title %}{{ r.title_en }}{% if r.year %} · {% endif %}{% endif %}{{ r.year or "" }}</span>
+    <span class="ruler"></span>
+    <progress aria-label="Recording time" value="{{ i.pct }}" max="100"></progress>
+    <span class="spread"><time>{{ when(r.rec_start)[-5:] }}</time><b>{% if i.size %}{{ i.size | size }} so far{% endif %}</b><time>{{ when(r.rec_end)[-5:] }}</time></span>
+  </a>
+  {% else %}
+  <p class="panel muted">No recordings in progress.</p>
+  {% endfor %}
+  {% for w in working %}
+  <div class="item">
+    <div class="grow"><strong>{{ w.what }}</strong><small>{{ {"fetch": "Downloading", "ingest": "Filing", "refile": "Filing", "relabel": "Relabeling", "trim": "Trimming"}.get(w.j.type, "Running") }}{% if w.j.started_at %} · Started at {{ when(w.j.started_at) }}{% endif %}</small></div>
+    <a href="{{ '/downloads' if w.j.type == 'fetch' else '/jobs' }}">{{ "Downloads" if w.j.type == "fetch" else "Jobs" }} {{ ui.icon("next") }}</a>
+  </div>
+  {% endfor %}
+</section>
+
+<div class="side">
+{% if problems %}
+<section class="area-issues">
+  {{ ui.section_head("Problems") }}
+  {% for p in problems %}
+  <a class="item" href="{{ p.url }}">{{ ui.icon(p.icon) }}<div class="grow"><strong>{{ p.title }}</strong><small>{{ p.detail }}</small></div>{% if p.n %}<span class="number">{{ p.n }}</span>{% endif %}{{ ui.icon("arrow") }}</a>
+  {% endfor %}
+</section>
+{% endif %}
+
+<section class="area-decisions">
+  {{ ui.section_head("Needs a decision") }}
+  {% for title, icon, url, n, detail in decisions %}
+  <a class="item" href="{{ url }}">{{ ui.icon(icon) }}<div class="grow"><strong>{{ title }}</strong>{% if detail %}<small>{{ detail }}</small>{% endif %}</div><span class="number">{{ n }}</span>{{ ui.icon("arrow") }}</a>
+  {% else %}
+  <p class="empty">Nothing needs a decision.</p>
+  {% endfor %}
+</section>
+
+</div>
+
+<div>
+<section class="area-coming">
+  {{ ui.section_head("Coming up", "/guide", "Guide") }}
+  {% for r in upcoming %}{% set at = when(r.start) %}
+  <div class="item"><time>{{ at[-5:] }}</time><div class="grow">{{ slot_name(r) }}<small>{{ channel_names.get(r.channel, r.channel) }} · {{ (r.end - r.start) | duration }}{% if at | length > 5 %} · {{ at[:-6] }}{% endif %}</small></div>{{ ui.status("recording", "scheduled") }}</div>
+  {% else %}
+  <p class="empty">No recordings scheduled.</p>
+  {% endfor %}
+</section>
+
+<section class="area-process">
+  {{ ui.section_head("Publishing", "/publish", "Publish") }}
+  {% for j in publishing.running %}
+  <div class="meter">
+    <div class="spread"><strong lang="sq">{{ j.title }}</strong>{% if j.pct is not none %}<b>{{ j.pct }}%</b>{% endif %}</div>
+    {% if j.pct is not none %}<progress aria-label="{{ j.stage }}" value="{{ j.pct }}" max="100"></progress>{% endif %}
+    <small>{{ j.stage }}{% if j.started_at %} · Started at {{ when(j.started_at) }}{% endif %}</small>
+  </div>
+  {% endfor %}
+  <div class="item">
+    <div class="grow">{{ publishing.published }} of {{ publishing.films }} films
+      <small>{% if publishing.queued %}{{ publishing.queued }} queued{% elif not publishing.running %}Nothing queued{% endif %}
+        {%- if publishing.auto and publishing.next_window %}{% if publishing.queued or not publishing.running %} · {% endif %}Next window {{ when(publishing.next_window) }}{% endif %}</small></div>
+    <small>{{ "{:,.2f}".format(publishing.used_gb) }} / {{ "{:,.0f}".format(publishing.max_gb) }} GB</small>
+  </div>
+</section>
+
+</div>
+
+<div class="side">
+<section class="area-channels">
+  {{ ui.section_head("Channel watch", "/watch", "Open watch") }}
+  {% if watching.enabled %}
+  <div class="item">{% if watching.streaming %}<span class="status ok">{{ ui.icon("live") }}{{ watching.streaming }} streaming</span>{% else %}<span class="status muted">{{ ui.icon("minus") }}None streaming</span>{% endif %}<small>{{ watching.enabled }} on</small></div>
+  {% else %}
+  <p class="empty">No channels are watched.</p>
+  {% endif %}
+</section>
+</div>
+</div>
+<p class="totals"><a href="/catalog">{{ counts.films }} film{{ "s" if counts.films != 1 }}</a> · <a href="/shows">{{ counts.following }} followed show{{ "s" if counts.following != 1 }}</a></p>
+{% endblock %}
