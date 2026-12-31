@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Protocol
 
 import httpx
+
+log = logging.getLogger(__name__)
 
 ANIMATION_GENRE = 16
 IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
@@ -92,6 +95,34 @@ class TmdbClient:
             )
             for m in data.get("results", [])
         ]
+
+    def popular_movies(self, page: int = 1, language: str = "en-US") -> list[TmdbMovie]:
+        """Fetch one page of TMDB popular movies (page bounded to 1..20)."""
+        bounded_page = max(1, min(int(page), 20))
+        try:
+            data = self._get("/movie/popular", language=language, page=bounded_page)
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("tmdb popular_movies(page=%d) failed: %s", bounded_page, exc)
+            return []
+        results = data.get("results")
+        if not isinstance(results, list):
+            return []
+        out: list[TmdbMovie] = []
+        for m in results:
+            if not isinstance(m, dict) or not isinstance(m.get("id"), int):
+                continue
+            out.append(
+                TmdbMovie(
+                    tmdb_id=m["id"],
+                    title=m.get("title") or "",
+                    original_title=m.get("original_title") or "",
+                    year=_year(m.get("release_date")),
+                    genre_ids=m.get("genre_ids") or [],
+                    poster_path=m.get("poster_path"),
+                    popularity=float(m.get("popularity") or 0.0),
+                )
+            )
+        return out
 
     def movie_details(self, tmdb_id: int) -> TmdbMovie:
         m = self._get(

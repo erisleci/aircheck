@@ -1,0 +1,308 @@
+{# Clip Editor pane: movie picker, preview stage, timing, framing, captions, social copy & sharing. #}
+{% import "_ui.html" as ui %}
+
+<section class="clips-editor" id="clips-editor"
+  data-active-clip-id="{{ active_clip.id if active_clip else '' }}"
+  data-active-copy-id="{{ selected_copy_id or '' }}"
+  data-clip-status="{{ active_clip.status if active_clip else '' }}">
+
+  <div class="clips-pane-head">
+    <div>
+      <h2>{% if active_clip %}{{ active_clip.name }}{% else %}New clip{% endif %}</h2>
+      <small class="muted">
+        {% if active_clip %}
+          {{ active_clip.source_title }} · rev {{ active_clip.revision }}
+        {% else %}
+          Pick an owned movie to start a clip manually, or ask the assistant on the left.
+        {% endif %}
+      </small>
+    </div>
+    <div class="actions">
+      {% if active_clip %}
+        <span data-editor-status>{{ ui.status("clip", active_clip.status) }}</span>
+      {% endif %}
+      <form method="post" action="/clips/drafts" class="clips-inline-form" id="clips-new-draft-form">
+        <input type="hidden" name="copy_id" value="{{ selected_copy_id or (movies[0].copy_id if movies else '') }}" data-new-draft-copy>
+        <button type="submit"{% if not movies %} disabled{% endif %}>New draft</button>
+      </form>
+    </div>
+  </div>
+
+  {% if not movies %}
+  <div class="flash warn">
+    {{ ui.icon("warn") }}
+    <span>No trimmed, healthy movies are currently available under the media root.</span>
+  </div>
+  {% elif not active_clip %}
+  <form method="post" action="/clips/drafts" class="clips-empty-editor">
+    <label class="field">Movie
+      <select name="copy_id" required>
+        {% for m in movies %}
+        <option value="{{ m.copy_id }}"{{ ' selected' if m.copy_id == selected_copy_id }}>
+          {{ m.display_title }}{% if m.dub_label %} · {{ m.dub_label }}{% endif %}{% if m.vote_average %} · ★ {{ m.vote_average }}{% endif %}
+        </option>
+        {% endfor %}
+      </select>
+    </label>
+    <div class="actions">
+      <button type="submit" class="primary">Create clip draft</button>
+    </div>
+  </form>
+  {% else %}
+  {% set c = active_clip %}
+
+  {% if not c.source_available %}
+  <div class="flash warn">
+    {{ ui.icon("warn") }}
+    <span><strong>Source unavailable.</strong> The original movie copy was removed or modified on disk. You can still play, download, and share existing exports.</span>
+  </div>
+  {% endif %}
+  {% if c.error %}
+  <div class="flash bad">
+    {{ ui.icon("error") }}
+    <span>{{ c.error }}</span>
+  </div>
+  {% endif %}
+
+  <div class="clips-stage-grid">
+    {# Left: Rendered MP4 player OR live approximate CSS preview #}
+    <div class="clips-preview-col">
+      <div class="clips-preview-tabs">
+        <button type="button" class="clips-tab-btn is-active" data-preview-mode="approx">Live preview (approximate)</button>
+        <button type="button" class="clips-tab-btn" data-preview-mode="video"{% if not c.video_url %} disabled{% endif %}>Rendered MP4</button>
+      </div>
+
+      <div class="clips-approx-wrap" data-preview-pane="approx">
+        <div class="clips-stage aspect-{{ c.aspect | replace(':', '-') }} framing-{{ c.framing }}" id="clips-live-stage" style="--crop-x: {{ (c.crop_x * 100) | round(1) }}%">
+          {% set preview_img = c.cover_url or (strip_times[0].url if strip_times else '') %}
+          <div class="clips-stage-bg"{% if preview_img %} style="background-image: url('{{ preview_img }}')"{% endif %}></div>
+          <div class="clips-stage-fg">
+            {% if preview_img %}
+            <img id="clips-stage-img" src="{{ preview_img }}" alt="Approximate clip framing preview">
+            {% else %}
+            <span class="muted">No frame preview</span>
+            {% endif %}
+          </div>
+          <div class="clips-stage-title" id="clips-stage-title">{{ c.title_overlay }}</div>
+          <div class="clips-stage-caption" id="clips-stage-caption"{% if not c.burn_captions or not c.captions %} hidden{% endif %}>
+            {{ c.captions[0].text if c.captions else '' }}
+          </div>
+        </div>
+        <small class="muted clips-preview-note">Approximate CSS framing preview · exact fonts, blur, and loudnorm apply on render.</small>
+      </div>
+
+      <div class="clips-video-wrap" data-preview-pane="video" hidden>
+        {% if c.video_url %}
+        <video id="clips-rendered-video" src="{{ c.video_url }}" poster="{{ c.cover_url or '' }}" playsinline controls preload="metadata"></video>
+        <small class="muted">Rendered revision {{ c.rendered_rev }}{% if c.stale %} (older than current rev {{ c.revision }}){% endif %}{% if c.output_size %} · {{ c.output_size | size }}{% endif %}</small>
+        {% else %}
+        <p class="muted">Render this clip to play the finished MP4 here.</p>
+        {% endif %}
+      </div>
+    </div>
+
+    {# Right: Form controls #}
+    <div class="clips-controls-col">
+      <form method="post" action="/clips/{{ c.id }}/edit" id="clips-edit-form" class="clips-form">
+        <input type="hidden" name="expected_revision" value="{{ c.revision }}" id="clip-expected-rev">
+        <input type="hidden" name="burn_captions_present" value="1">
+        <input type="hidden" name="captions_json" id="clip-captions-json" value='{{ c.captions | tojson }}'>
+
+        <div class="clips-field-row">
+          <label class="field grow">Clip name
+            <input type="text" name="name" value="{{ c.name }}" maxlength="120" required>
+          </label>
+          <label class="field grow">Movie &amp; dub
+            <select name="copy_id" id="clip-copy-select">
+              {% for m in movies %}
+              <option value="{{ m.copy_id }}"{{ ' selected' if m.copy_id == c.copy_id }}>
+                {{ m.display_title }}{% if m.dub_label %} · {{ m.dub_label }}{% endif %}
+              </option>
+              {% endfor %}
+            </select>
+          </label>
+        </div>
+
+        <div class="clips-field-row">
+          <label class="field">Audio stream
+            <select name="audio_pos" id="clip-audio-select">
+              {% if selected_movie and selected_movie.audio_streams %}
+                {% for a in selected_movie.audio_streams %}
+                <option value="{{ a.pos }}"{{ ' selected' if a.pos == c.audio_pos }}>{{ a.label }}</option>
+                {% endfor %}
+              {% else %}
+                <option value="{{ c.audio_pos }}" selected>Track {{ c.audio_pos + 1 }}</option>
+              {% endif %}
+            </select>
+          </label>
+          <label class="field">Aspect
+            <select name="aspect" id="clip-aspect">
+              {% for a in aspects %}
+              <option value="{{ a }}"{{ ' selected' if a == c.aspect }}>{{ a }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="field">Framing
+            <select name="framing" id="clip-framing">
+              <option value="blur"{{ ' selected' if c.framing == 'blur' }}>Blurred background</option>
+              <option value="crop"{{ ' selected' if c.framing == 'crop' }}>Center / pan crop</option>
+              <option value="cinema"{{ ' selected' if c.framing == 'cinema' }}>Cinema letterbox</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="clips-timing-grid">
+          <div class="clips-time-box">
+            <label class="field">In (HH:MM:SS.mmm)
+              <input type="text" name="start" id="clip-start" value="{{ c.start_clock }}" autocomplete="off" required>
+            </label>
+            <div class="clips-nudge-row" data-nudge-target="clip-start">
+              <button type="button" data-nudge="-1000">-1s</button>
+              <button type="button" data-nudge="-100">-0.1s</button>
+              <button type="button" data-nudge="100">+0.1s</button>
+              <button type="button" data-nudge="1000">+1s</button>
+            </div>
+          </div>
+
+          <div class="clips-time-box">
+            <label class="field">Out (HH:MM:SS.mmm)
+              <input type="text" name="end" id="clip-end" value="{{ c.end_clock }}" autocomplete="off" required>
+            </label>
+            <div class="clips-nudge-row" data-nudge-target="clip-end">
+              <button type="button" data-nudge="-1000">-1s</button>
+              <button type="button" data-nudge="-100">-0.1s</button>
+              <button type="button" data-nudge="100">+0.1s</button>
+              <button type="button" data-nudge="1000">+1s</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="clips-timing-meta">
+          <output id="clip-duration-out">Length: {{ (c.duration_ms / 1000) | round(1) }}s (1–120s)</output>
+          <button type="button" id="clip-snap-btn" data-snap-url="/clips/{{ c.id }}/snap"{% if not c.source_available %} disabled{% endif %}>Snap boundaries</button>
+          <span id="clip-snap-result" class="muted"></span>
+        </div>
+
+        <div class="clips-field-row">
+          <label class="field" id="clip-crop-wrap"{% if c.framing != 'crop' %} hidden{% endif %}>
+            Horizontal pan (<span id="clip-crop-val">{{ (c.crop_x * 100) | round | int }}%</span>)
+            <input type="range" name="crop_x" id="clip-crop-x" min="0" max="1" step="0.01" value="{{ c.crop_x }}">
+          </label>
+          <label class="field">Fade (ms)
+            <input type="number" name="fade_ms" id="clip-fade" min="0" max="1000" step="50" value="{{ c.fade_ms }}">
+          </label>
+        </div>
+
+        <label class="field">Title overlay (optional top safe area)
+          <input type="text" name="title_overlay" id="clip-title-overlay" value="{{ c.title_overlay }}" maxlength="120" placeholder="e.g. Mbreti Luan · Skena ikonike">
+        </label>
+        {% if not overlays_ready %}
+        <small class="warn">Font or libass unavailable on this host — clips will render without burned text overlays.</small>
+        {% endif %}
+
+        <label class="clips-check">
+          <input type="checkbox" name="burn_captions" id="clip-burn-captions" value="1"{{ ' checked' if c.burn_captions }}>
+          <span>Burn Albanian captions into video</span>
+        </label>
+
+        {# Editable caption rows #}
+        <details class="more" id="clips-captions-panel"{% if c.captions %} open{% endif %}>
+          <summary>Captions ({{ c.captions | length }} rows)</summary>
+          <div class="inside">
+            <div class="clips-caption-rows" id="clip-caption-rows">
+              {% for cue in c.captions %}
+              <div class="clips-caption-row" data-caption-row>
+                <input type="number" class="cap-start" min="0" step="50" value="{{ cue.start_ms }}" aria-label="Start ms">
+                <input type="number" class="cap-end" min="100" step="50" value="{{ cue.end_ms }}" aria-label="End ms">
+                <input type="text" class="cap-text" value="{{ cue.text }}" maxlength="180" aria-label="Caption text">
+                <button type="button" class="plain cap-del" aria-label="Remove row">×</button>
+              </div>
+              {% endfor %}
+            </div>
+            <div class="actions">
+              <button type="button" id="clip-add-caption">Add caption row</button>
+              <button type="submit" name="action" value="transcribe"{% if not c.source_available %} disabled{% endif %}>Auto-transcribe Albanian (Whisper)</button>
+            </div>
+          </div>
+        </details>
+
+        {# Frame strip picker #}
+        {% if strip_times and c.copy_id %}
+        <div class="clips-strip-wrap">
+          <div class="clips-strip-head">
+            <small class="muted">Click a frame to set:</small>
+            <label class="clips-radio"><input type="radio" name="_pick_edge" value="start" checked> In</label>
+            <label class="clips-radio"><input type="radio" name="_pick_edge" value="end"> Out</label>
+          </div>
+          <div class="clips-frame-strip" id="clips-frame-strip">
+            {% for f in strip_times %}
+            <button type="button" class="clips-frame-btn" data-frame-ms="{{ f.ms }}" data-frame-url="{{ f.url }}">
+              <img src="{{ f.url }}" alt="" loading="lazy">
+              <span>{{ f.label }}</span>
+            </button>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+
+        <div class="actions clips-primary-actions">
+          <button type="submit" name="action" value="save">Save draft</button>
+          <button type="submit" name="action" value="render" class="primary" data-busy="Queuing…"{% if not c.source_available %} disabled{% endif %}>Save &amp; Render MP4</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  {# Social copy editor #}
+  <form method="post" action="/clips/{{ c.id }}/social" class="clips-social-box" id="clips-social-form">
+    <h3>Social captions &amp; sharing</h3>
+    <div class="clips-social-grid">
+      <label class="field">Albanian caption
+        <textarea name="social_sq" id="clip-social-sq" rows="3" maxlength="2000" placeholder="Përshkrimi në shqip për Reels / TikTok / Shorts…">{{ c.social_sq }}</textarea>
+      </label>
+      <label class="field">English caption
+        <textarea name="social_en" id="clip-social-en" rows="3" maxlength="2000" placeholder="English caption for international viewers…">{{ c.social_en }}</textarea>
+      </label>
+    </div>
+    <label class="field">Hashtags
+      <input type="text" name="hashtags" id="clip-hashtags" value="{{ c.hashtags }}" maxlength="400" placeholder="#clips #animation #movies">
+    </label>
+    <div class="actions">
+      <button type="submit">Save social copy</button>
+      <button type="button" data-copy-caption="sq">Copy Albanian caption</button>
+      <button type="button" data-copy-caption="en">Copy English caption</button>
+    </div>
+  </form>
+
+  {# Export & Share action bar #}
+  <div class="clips-share-bar">
+    <div class="actions">
+      {% if c.download_url %}
+      <a class="button primary" href="{{ c.download_url }}" id="clip-download-mp4">Download MP4</a>
+      {% else %}
+      <button type="button" disabled>Download MP4</button>
+      {% endif %}
+      {% if c.cover_url %}
+      <a class="button" href="{{ c.cover_url }}" download>Download cover</a>
+      {% endif %}
+      {% if c.srt_url %}
+      <a class="button" href="{{ c.srt_url }}">Download SRT</a>
+      {% endif %}
+      {% if c.video_url %}
+      <button type="button" id="clip-web-share" data-share-url="{{ c.video_url }}" data-share-title="{{ c.name }}" hidden>Share</button>
+      {% endif %}
+      {% if c.video_url and telegram_ready %}
+      <form method="post" action="/clips/{{ c.id }}/telegram" class="clips-inline-form">
+        <button type="submit" data-busy="Sending…" data-telegram-btn="{{ c.id }}">Send to Telegram</button>
+      </form>
+      {% elif not telegram_ready %}
+      <button type="button" disabled title="Configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID">Send to Telegram</button>
+      {% endif %}
+      <form method="post" action="/clips/{{ c.id }}/delete" class="clips-inline-form" {{ ui.confirm("Delete clip '" ~ c.name ~ "' and its rendered files?", "Delete clip") }}>
+        <button type="submit" class="plain">Delete</button>
+      </form>
+    </div>
+    <span class="muted" id="clips-share-feedback" role="status"></span>
+  </div>
+  {% endif %}
+</section>

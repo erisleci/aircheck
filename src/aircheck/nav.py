@@ -41,6 +41,7 @@ GROUPS = (
         Item("Shows", "/shows", "shows"),
         Item("Archive", "/archive", "archive"),
         Item("Publish", "/publish", "publish"),
+        Item("Clips", "/clips", "clips", count="clips_ready", counts_what="ready"),
     )),
     Group("Television", (
         Item("Guide", "/guide", "guide", live=True),

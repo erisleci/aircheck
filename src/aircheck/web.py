@@ -201,7 +201,9 @@ def counts(conn: sqlite3.Connection, year_cutoff: int) -> dict[str, int]:
                 WHERE enabled = 1 AND status = 'error') AS watch_errors,
              (SELECT count(*) FROM copies WHERE needs_trim = 1) AS trim,
              (SELECT count(*) FROM voice_predictions WHERE status = 'suggested')
-               + (SELECT count(*) FROM voice_dub_checks WHERE status = 'suggested') AS voices""",
+               + (SELECT count(*) FROM voice_dub_checks WHERE status = 'suggested') AS voices,
+             (SELECT count(*) FROM clips
+                WHERE rendered_rev IS NOT NULL AND rendered_rev = revision) AS clips_ready""",
         {"cutoff": year_cutoff},
     ).fetchone()
     return {**dict(r), "review": r["unsorted"] + r["posts"] + r["refs"]}
@@ -363,6 +365,7 @@ _JOB_GROUPS = {
     "publish": "publishing", "publish_upload": "publishing", "publish_auto": "publishing",
     "voice_analyze": "voice analysis", "voice_enroll": "voice analysis",
     "voice_language": "voice analysis", "voice_backfill": "voice analysis",
+    "clip_render": "clip studio", "clip_transcribe": "clip studio", "clip_inspect": "clip studio",
 }  # fmt: skip
 
 
@@ -1094,6 +1097,9 @@ JOB_KINDS = {
     "publish": ("Publish", "Encoding"),
     "publish_upload": ("Publish", "Uploading"),
     "publish_auto": ("Overnight publish", "Checking"),
+    "clip_render": ("Clip render", "Rendering"),
+    "clip_transcribe": ("Clip captions", "Transcribing"),
+    "clip_inspect": ("Scene inspect", "Inspecting"),
     "voice_analyze": ("Voice analysis", "Analyzing"),
     "voice_backfill": ("Voice analysis of all films", "Analyzing"),
     "voice_enroll": ("Voice enrollment", "Enrolling"),
@@ -1149,6 +1155,13 @@ def describe_job(conn: sqlite3.Connection, j) -> str:
         return f"Upload {_copy_name_year(conn, p.get('copy_id'))}"
     if t == "publish_auto":
         return "Overnight auto-publish check"
+    if t in ("clip_render", "clip_transcribe"):
+        cid = p.get("clip_id")
+        crow = conn.execute("SELECT name, source_title FROM clips WHERE id = ?", (cid,)).fetchone()
+        label = (crow["name"] or crow["source_title"]) if crow else f"clip #{cid}"
+        return f"Render clip: {label}" if t == "clip_render" else f"Transcribe clip: {label}"
+    if t == "clip_inspect":
+        return f"Inspect scene in {_copy_name_year(conn, p.get('copy_id'))}"
     name = JOB_KINDS.get(t, (t,))[0]
     return f"{name}: {_copy_name_year(conn, p['copy_id'])}" if p.get("copy_id") else name
 
@@ -3539,20 +3552,51 @@ def watch_sheet(request: Request, wid: int, name: str):
     return FileResponse(path, media_type="image/jpeg")
 
 
+_OPENAI_NEXT_COOKIE = "openai_oauth_next"
+_OPENAI_NEXT_ALLOWLIST = {
+    "/watch": "/watch",
+    "watch": "/watch",
+    "/clips": "/clips",
+    "clips": "/clips",
+}
+
+
+def _openai_return_to(next_param: str | None = None, request: Request | None = None) -> str:
+    cand = (next_param or "").strip().strip('"')
+    if cand in _OPENAI_NEXT_ALLOWLIST:
+        return _OPENAI_NEXT_ALLOWLIST[cand]
+    if request is not None:
+        cookie_val = (request.cookies.get(_OPENAI_NEXT_COOKIE) or "").strip().strip('"')
+        if cookie_val in _OPENAI_NEXT_ALLOWLIST:
+            return _OPENAI_NEXT_ALLOWLIST[cookie_val]
+    return "/watch"
+
+
 @router.post("/watch/openai/start")
-def watch_openai_start(request: Request):
+def watch_openai_start(request: Request, next: str = Form("")):
     from . import openai_auth
 
     settings = request.app.state.settings
     store = openai_auth.OpenAIAuthStore(settings.openai_auth_path)
     redirect_uri = f"http://localhost:{settings.http_port}/watch/openai/callback"
     auth_url = store.start_oauth(redirect_uri=redirect_uri, app_name="Aircheck")
+    dest = _openai_return_to(next)
     host = (request.url.hostname or "").lower()
     if host in ("localhost", "127.0.0.1", "::1"):
-        return RedirectResponse(auth_url, status_code=303)
-    return back(
-        "/watch", "Sign-in started — open the ChatGPT link below and paste the redirect URL."
+        resp: RedirectResponse = RedirectResponse(auth_url, status_code=303)
+    else:
+        resp = back(
+            dest, "Sign-in started — open the ChatGPT link below and paste the redirect URL."
+        )
+    resp.set_cookie(
+        _OPENAI_NEXT_COOKIE,
+        dest.lstrip("/"),
+        max_age=900,
+        httponly=True,
+        samesite="lax",
+        path="/",
     )
+    return resp
 
 
 @router.api_route("/watch/{wid}/live.m3u8", methods=["GET", "HEAD"])
@@ -3590,30 +3634,46 @@ def watch_openai_callback(
 ):
     from . import openai_auth
 
+    dest = _openai_return_to(request=request)
     if error:
-        return back(
-            "/watch", f"ChatGPT sign-in cancelled: {error} {error_description}".strip(), error=True
+        resp = back(
+            dest, f"ChatGPT sign-in cancelled: {error} {error_description}".strip(), error=True
         )
+        resp.delete_cookie(_OPENAI_NEXT_COOKIE, path="/")
+        return resp
     store = openai_auth.OpenAIAuthStore(request.app.state.settings.openai_auth_path)
     try:
         st = store.complete_oauth(code=code, state=state, client_id=client_id or None)
     except Exception as e:  # noqa: BLE001
-        return back("/watch", f"ChatGPT sign-in failed: {e}", error=True)
+        resp = back(dest, f"ChatGPT sign-in failed: {e}", error=True)
+        resp.delete_cookie(_OPENAI_NEXT_COOKIE, path="/")
+        return resp
     who = st["email"] or "ChatGPT"
-    return back("/watch", f"Connected {who} ({st['model']}, mode: {st['mode']}).")
+    resp = back(dest, f"Connected {who} ({st['model']}, mode: {st['mode']}).")
+    resp.delete_cookie(_OPENAI_NEXT_COOKIE, path="/")
+    return resp
 
 
 @router.post("/watch/openai/complete")
-def watch_openai_complete(request: Request, callback_url: str = Form(...)):
+def watch_openai_complete(
+    request: Request,
+    callback_url: str = Form(...),
+    next: str = Form(""),
+):
     from . import openai_auth
 
+    dest = _openai_return_to(next, request)
     store = openai_auth.OpenAIAuthStore(request.app.state.settings.openai_auth_path)
     try:
         st = store.complete_oauth_from_url(callback_url)
     except Exception as e:  # noqa: BLE001
-        return back("/watch", f"ChatGPT sign-in failed: {e}", error=True)
+        resp = back(dest, f"ChatGPT sign-in failed: {e}", error=True)
+        resp.delete_cookie(_OPENAI_NEXT_COOKIE, path="/")
+        return resp
     who = st["email"] or "ChatGPT"
-    return back("/watch", f"Connected {who} ({st['model']}, mode: {st['mode']}).")
+    resp = back(dest, f"Connected {who} ({st['model']}, mode: {st['mode']}).")
+    resp.delete_cookie(_OPENAI_NEXT_COOKIE, path="/")
+    return resp
 
 
 @router.post("/watch/openai/config")
@@ -3621,21 +3681,26 @@ def watch_openai_config(
     request: Request,
     mode: str = Form("all"),
     model: str = Form("gpt-5-mini"),
+    next: str = Form(""),
 ):
     from . import openai_auth
 
+    dest = _openai_return_to(next, request)
     store = openai_auth.OpenAIAuthStore(request.app.state.settings.openai_auth_path)
     st = store.update_preferences(mode=mode, model=model)
-    return back("/watch", f"Updated ChatGPT vision: {st['model']} ({st['mode']}).")
+    return back(dest, f"Updated ChatGPT settings: {st['model']} ({st['mode']}).")
 
 
 @router.post("/watch/openai/logout")
-def watch_openai_logout(request: Request):
+def watch_openai_logout(request: Request, next: str = Form("")):
     from . import openai_auth
 
+    dest = _openai_return_to(next, request)
     store = openai_auth.OpenAIAuthStore(request.app.state.settings.openai_auth_path)
     store.logout()
-    return back("/watch", "Signed out of ChatGPT.")
+    resp = back(dest, "Signed out of ChatGPT.")
+    resp.delete_cookie(_OPENAI_NEXT_COOKIE, path="/")
+    return resp
 
 
 # ---- voice recognition --------------------------------------------------------------

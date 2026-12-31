@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+{% from "_clip_card.html" import clip_card %}
+{% block title %}Clip Studio{% endblock %}
+{% block body %}
+{% call ui.heading("Clip Studio", "Library") %}
+  <div class="clips-view-switch" role="tablist" aria-label="Clip Studio view">
+    <a class="button{{ ' strong' if view_mode == 'studio' }}" href="/clips?view=studio{% if active_session %}&session={{ active_session.id }}{% endif %}{% if active_clip %}&clip={{ active_clip.id }}{% endif %}">Studio</a>
+    <a class="button{{ ' strong' if view_mode == 'gallery' }}" href="/clips?view=gallery{% if active_session %}&session={{ active_session.id }}{% endif %}">Saved clips ({{ saved_clips | length }})</a>
+  </div>
+{% endcall %}
+
+{# Responsive <=760px tab bar (Assistant | Editor | Saved) #}
+<nav class="clips-mobile-tabs" role="tablist" aria-label="Clip Studio panels">
+  <button type="button" role="tab" aria-selected="true" data-mobile-tab="assistant">Assistant</button>
+  <button type="button" role="tab" aria-selected="false" data-mobile-tab="editor">Editor</button>
+  <button type="button" role="tab" aria-selected="false" data-mobile-tab="saved">Saved ({{ saved_clips | length }})</button>
+</nav>
+
+<div class="clips-studio-shell{{ ' is-gallery' if view_mode == 'gallery' }}" id="clips-studio" data-mobile-panel="assistant">
+  {# Left 40%: ChatGPT Scene Assistant #}
+  <section class="clips-assistant" id="clips-assistant"
+    data-session-id="{{ active_session.id }}"
+    data-ai-connected="{{ '1' if ai.connected else '0' }}"
+    data-ai-provider="{{ ai.provider or '' }}">
+
+    <div class="clips-pane-head">
+      <div>
+        <h2>Scene Assistant</h2>
+        <small class="muted">
+          {% if ai.provider == 'oauth' %}
+            ChatGPT connected{% if ai.email %} ({{ ai.email }}){% endif %} · {{ ai.model }}
+          {% elif ai.provider == 'api_key' %}
+            OpenAI API key · {{ ai.model }}
+          {% else %}
+            ChatGPT disconnected · manual editor ready
+          {% endif %}
+        </small>
+      </div>
+      <div class="actions">
+        <form method="post" action="/clips/chat/sessions" class="clips-inline-form">
+          <button type="submit">New chat</button>
+        </form>
+        {% if ai.oauth_connected %}
+        <form method="post" action="/watch/openai/logout" class="clips-inline-form" {{ ui.confirm("Sign out of ChatGPT? Watch and Clip Studio OAuth will disconnect.", "Sign out") }}>
+          <input type="hidden" name="next" value="/clips">
+          <button type="submit" class="plain">Sign out</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if sessions | length > 1 %}
+    <div class="clips-sessions-bar">
+      <select id="clips-session-picker" aria-label="Conversation">
+        {% for s in sessions %}
+        <option value="{{ s.id }}"{{ ' selected' if s.id == active_session.id }}>{{ s.title }} ({{ s.msg_count }})</option>
+        {% endfor %}
+      </select>
+      <form method="post" action="/clips/chat/sessions/{{ active_session.id }}/delete" class="clips-inline-form" {{ ui.confirm("Delete this conversation? Saved clips will be kept.", "Delete chat") }}>
+        <button type="submit" class="plain">Delete chat</button>
+      </form>
+    </div>
+    {% endif %}
+
+    {% if not ai.connected %}
+    <div class="clips-onboarding">
+      <h3>Connect ChatGPT</h3>
+      <p>Sign in with your ChatGPT subscription to search popular movies in your library, inspect scenes visually, pick timestamps, and draft captions.</p>
+      <p class="muted">Data notice: when you use the assistant, your prompts, local movie titles/metadata, and sampled scene frames or short dialogue snippets you ask to inspect are sent to OpenAI.</p>
+      <form method="post" action="/watch/openai/start">
+        <input type="hidden" name="next" value="/clips">
+        <button type="submit" class="primary">Sign in with ChatGPT</button>
+      </form>
+      {% if ai.pending %}
+      <div class="clips-pending-oauth">
+        <p><a href="{{ ai.pending.auth_url }}" target="_blank" rel="noopener">Open ChatGPT sign-in page</a>, then paste the redirected <code>http://localhost:…/watch/openai/callback?…</code> URL below:</p>
+        <form method="post" action="/watch/openai/complete">
+          <input type="hidden" name="next" value="/clips">
+          <label class="field">Redirect URL
+            <input type="text" name="callback_url" placeholder="http://localhost:8080/watch/openai/callback?code=…" autocomplete="off" required>
+          </label>
+          <button type="submit" class="primary">Finish sign-in</button>
+        </form>
+      </div>
+      {% endif %}
+      <p class="muted">Manual editing on the right works 100% offline even when ChatGPT is disconnected.</p>
+    </div>
+    {% else %}
+    {% if ai.oauth_connected %}
+    <details class="more clips-model-picker">
+      <summary>Model: {{ ai.model }}</summary>
+      <div class="inside">
+        <form method="post" action="/watch/openai/config" class="clips-field-row">
+          <input type="hidden" name="next" value="/clips">
+          <label class="field grow">ChatGPT model
+            <select name="model">
+              {% for m in ai.available_models %}
+              <option value="{{ m }}"{{ ' selected' if m == ai.model }}>{{ m }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <button type="submit">Save</button>
+        </form>
+      </div>
+    </details>
+    {% endif %}
+
+    <div class="clips-chat-log" id="clips-chat-log" aria-live="polite">
+      {% if not messages %}
+      <div class="clips-starters" id="clips-starters">
+        <p class="muted">Try asking:</p>
+        <button type="button" data-starter="What are some popular movies we have in the library?">Popular films in my library</button>
+        <button type="button" data-starter="Pick one of our most popular movies and suggest an iconic scene for Instagram Reels.">Suggest iconic scenes for Reels</button>
+        <button type="button" data-starter="Make a 25s vertical clip with Albanian captions and social copy from our top movie.">Make a 25s vertical clip with Albanian captions</button>
+      </div>
+      {% else %}
+        {% for m in messages %}
+          {% if m.role == 'user' %}
+          <div class="clips-msg is-user"><div class="clips-msg-body">{{ m.content }}</div></div>
+          {% elif m.role == 'assistant' %}
+          <div class="clips-msg is-assistant"><div class="clips-msg-body">{{ m.content }}</div></div>
+          {% elif m.role == 'tool' %}
+          <div class="clips-msg is-tool"><small class="muted">{{ m.content }}</small></div>
+          {% endif %}
+        {% endfor %}
+      {% endif %}
+    </div>
+
+    <form class="clips-chat-form" id="clips-chat-form" method="post" action="/clips/chat/sessions/{{ active_session.id }}/turn">
+      <textarea name="message" id="clips-chat-input" rows="2" placeholder="Ask for popular movies, inspect a scene, or cut a Reel…" required></textarea>
+      <div class="actions">
+        <span class="muted clips-chat-status" id="clips-chat-status"></span>
+        <button type="submit" class="primary" id="clips-chat-send">Send</button>
+      </div>
+    </form>
+    {% endif %}
+  </section>
+
+  {# Right 60%: Manual Clip Editor #}
+  {% include "_clip_editor.html" %}
+</div>
+
+{# Saved Clips Gallery #}
+<section class="clips-gallery-section{{ ' is-primary' if view_mode == 'gallery' }}" id="clips-gallery">
+  <div class="section-head">
+    <h2>Saved clips ({{ saved_clips | length }})</h2>
+    <small class="muted">{{ popularity_note }}</small>
+  </div>
+  {% if not saved_clips %}
+  <p class="empty">No saved clips yet. Create a draft in the editor or ask the Scene Assistant.</p>
+  {% else %}
+  <div class="clips-gallery-grid" id="clips-gallery-grid">
+    {% for c in saved_clips %}
+      {{ clip_card(c, active_id=(active_clip.id if active_clip else none), telegram_ready=telegram_ready) }}
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+<script type="module" src="{{ static_url('clips.js') }}"></script>
+{% endblock %}

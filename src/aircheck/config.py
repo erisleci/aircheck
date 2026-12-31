@@ -127,6 +127,10 @@ class Settings(BaseSettings):
     publish_window_start: int = 3
     publish_window_end: int = 10
 
+    # Clip Studio: optional explicit font file and TMDB ratings snapshot.
+    clip_font_path: Path | None = None
+    clip_ratings_path: Path | None = None
+
     @property
     def marker_paths(self) -> list[Path]:
         return [Path(p.strip()) for p in self.media_markers.split(",") if p.strip()]
@@ -174,6 +178,14 @@ class Settings(BaseSettings):
     @property
     def voice_clips_dir(self) -> Path:
         return self.scratch_root / "voice-clips"
+
+    @property
+    def clips_dir(self) -> Path:
+        return self.db_path.parent / "clips"
+
+    @property
+    def clips_scratch_dir(self) -> Path:
+        return self.scratch_root / "clips"
 
     @property
     def publish_tmp_dir(self) -> Path:

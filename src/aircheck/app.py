@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, db, jellyfin, jobs, services, storage, web, window
+from . import __version__, clips_web, db, jellyfin, jobs, services, storage, web, window
 from .config import Settings
 from .inbox import InboxWatcher
 from .jobs import Worker
@@ -80,7 +80,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 Worker(
                     connect,
                     services.job_handlers(
-                        settings, exclude=("publish", "publish_auto", "publish_upload")
+                        settings,
+                        exclude=(
+                            "publish",
+                            "publish_auto",
+                            "publish_upload",
+                            "clip_render",
+                            "clip_transcribe",
+                            "clip_inspect",
+                        ),
                     ),
                     name="aircheck-worker",
                     held=held,
@@ -95,6 +103,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     connect,
                     services.job_handlers(settings, only=("publish_upload",)),
                     name="aircheck-publish-upload",
+                    held=held,
+                ),
+                Worker(
+                    connect,
+                    services.job_handlers(
+                        settings, only=("clip_render", "clip_transcribe", "clip_inspect")
+                    ),
+                    name="aircheck-clip",
                     held=held,
                 ),
                 InboxWatcher(settings, connect),
@@ -117,6 +133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.tmdb = client_from_settings(settings)
     app.state.refresh = lambda: jellyfin.refresh_library(settings)
     app.include_router(web.router)
+    app.include_router(clips_web.router)
     app.mount("/static", StaticFiles(directory=web.STATIC_DIR), name="static")
 
     @app.get("/health")
