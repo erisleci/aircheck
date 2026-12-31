@@ -163,11 +163,14 @@ def job_handlers(
                     jobs.enqueue(conn, "epg", again, delay_s=delay)
 
         def cleanup(payload: dict) -> None:
-            """Twice a day: remove test clips older than RECORD_TEST_KEEP_H, and test
-            rows older than a week."""
+            """Twice a day: remove test clips older than RECORD_TEST_KEEP_H, test rows
+            older than a week, repeat recordings, and abandoned clip scratch dirs."""
+            from . import clips
+
             try:
                 clean_tests(settings, conn)
                 clean_repeats(settings)
+                clips.sweep_scratch(settings, conn)
             finally:
                 if payload.get("repeat", True) and not jobs.pending(
                     conn, "cleanup", "repeat", True
@@ -525,6 +528,41 @@ def job_handlers(
                 ):
                     jobs.enqueue(conn, "publish_auto", {"repeat": True}, delay_s=600)
 
+        def clip_render(payload: dict) -> None:
+            from . import clips
+
+            job_id = jobs.current_job()
+            clips.run_render_job(
+                conn,
+                settings,
+                payload,
+                check_quiet=stop_if_quiet,
+                progress_cb=lambda info: jobs.set_progress(conn, job_id, info),
+            )
+
+        def clip_transcribe(payload: dict) -> None:
+            from . import clips
+
+            job_id = jobs.current_job()
+            clips.run_transcribe_job(
+                conn,
+                settings,
+                payload,
+                check_quiet=stop_if_quiet,
+                progress_cb=lambda info: jobs.set_progress(conn, job_id, info),
+            )
+
+        def clip_inspect(payload: dict) -> None:
+            from . import clips
+
+            job_id = jobs.current_job()
+            clips.run_inspect_job(
+                conn,
+                settings,
+                payload,
+                progress_cb=lambda info: jobs.set_progress(conn, job_id, info),
+            )
+
         all_handlers = {
             "ingest": ingest,
             "rename": rename,
@@ -544,6 +582,9 @@ def job_handlers(
             "publish": publish_job,
             "publish_upload": publish_upload_job,
             "publish_auto": publish_auto,
+            "clip_render": clip_render,
+            "clip_transcribe": clip_transcribe,
+            "clip_inspect": clip_inspect,
         }
         if only is not None:
             return {k: v for k, v in all_handlers.items() if k in only}

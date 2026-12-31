@@ -30,3 +30,10 @@ def test_missing_marker_degrades_and_blocks_writes(settings):
     assert not (settings.media_root / "movies").exists()
     with pytest.raises(storage.MediaUnavailable):
         storage.require_media(settings)
+
+
+def test_clips_router_mounted(settings):
+    with TestClient(create_app(settings)) as client:
+        r = client.get("/clips")
+    assert r.status_code == 200
+    assert "Clip Studio" in r.text

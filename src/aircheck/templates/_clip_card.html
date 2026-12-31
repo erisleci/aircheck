@@ -1,0 +1,41 @@
+{# Reusable saved clip card for the Saved Clips gallery and chat timeline. #}
+{% import "_ui.html" as ui %}
+{% macro clip_card(c, active_id=none, telegram_ready=false) %}
+<article class="clips-card{{ ' is-active' if active_id == c.id }}" data-clip-card="{{ c.id }}" data-clip-status="{{ c.status }}">
+  <a class="clips-card-thumb" href="/clips?clip={{ c.id }}" aria-label="Open {{ c.name }} in editor">
+    {% if c.cover_url %}
+    <img src="{{ c.cover_url }}" alt="" loading="lazy">
+    {% else %}
+    <span class="clips-card-placeholder">{{ ui.icon("clips") }}<span>{{ c.aspect }}</span></span>
+    {% endif %}
+    <span class="clips-badge">{{ c.aspect }} · {{ (c.duration_ms / 1000) | round(1) }}s</span>
+  </a>
+  <div class="clips-card-body">
+    <div class="clips-card-head">
+      <a class="clips-card-title" href="/clips?clip={{ c.id }}">{{ c.name }}</a>
+      {{ ui.status("clip", c.status) }}
+    </div>
+    <small class="muted">{{ c.source_title }} · {{ c.start_clock[:8] }}–{{ c.end_clock[:8] }}{% if c.output_size %} · {{ c.output_size | size }}{% endif %}</small>
+    {% if not c.source_available %}
+    <small class="warn">Source film changed or unavailable (existing export stays playable).</small>
+    {% endif %}
+    {% if c.error %}
+    <small class="bad">{{ c.error }}</small>
+    {% endif %}
+    <div class="actions clips-card-actions">
+      <a class="button" href="/clips?clip={{ c.id }}">Edit</a>
+      {% if c.download_url %}
+      <a class="button primary" href="{{ c.download_url }}">Download MP4</a>
+      {% endif %}
+      {% if c.download_url and telegram_ready %}
+      <form method="post" action="/clips/{{ c.id }}/telegram" class="clips-inline-form">
+        <button type="submit" data-telegram-btn="{{ c.id }}">Telegram</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/clips/{{ c.id }}/delete" class="clips-inline-form" {{ ui.confirm("Delete clip '" ~ c.name ~ "' and its rendered files?", "Delete clip") }}>
+        <button type="submit" class="plain">Delete</button>
+      </form>
+    </div>
+  </div>
+</article>
+{% endmacro %}

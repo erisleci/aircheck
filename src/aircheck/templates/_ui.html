@@ -5,6 +5,7 @@
   "shows": "M3 7h18v13H3zM6 3h12M8 11l5 2.5-5 2.5z",
   "archive": "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
   "publish": "M12 16V3m-6 6 6-6 6 6M4 15v6h16v-6",
+  "clips": "M6 6a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5m0 7a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5M8.2 9.5 20 18M8.2 14.5 20 6",
   "guide": "M3 5h18v16H3zM7 3v5m10-5v5M3 11h18M7 15h4",
   "watch": "M2 12Q12 -3 22 12Q12 27 2 12ZM16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0",
   "aired": "M3 10a9 9 0 1 1 1 7M3 4v6h6M12 7v6l3 2",
@@ -136,6 +137,15 @@
     "available": ("Available", "minus", "muted"),
     "none": ("No source", "minus", "muted"),
     "unmatched": ("No match", "warn", "warn"),
+  },
+  "clip": {
+    "draft": ("Draft", "minus", "muted"),
+    "queued": ("Queued", "clock", ""),
+    "transcribing": ("Transcribing", "play", ""),
+    "rendering": ("Rendering", "play", ""),
+    "ready": ("Ready", "check", "ok"),
+    "stale": ("Edited · re-render", "warn", "warn"),
+    "failed": ("Failed", "error", "bad"),
   },
 } -%}
 
