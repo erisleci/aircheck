@@ -82,7 +82,7 @@ Dead streams do not always disconnect. Some streams send black, silent placehold
 
 When a spare connection is free, a second capture records the same channel from another source. Wall-clock timestamps cannot align the two captures. Sources lag behind each other by several seconds, stalls leave clock gaps with no lost frames, and reconnects can resend seconds already captured. Instead, the recorder matches 8 seconds of audio from each side of a segment boundary against the backup capture. It cuts any missing stretch from the backup, re-encodes only that patch to match the main stream's codecs and frame layout, and trims duplicated heads.
 
-![TV guide showing an active recording with a pre-recording test clip, a scheduled film, and a completed recording with backup gap fill](docs/images/guide.png)
+![TV guide showing an active recording, a failed one, scheduled films with the results of their test clips, and earlier recordings](docs/images/guide.png)
 
 ### Continuous AI channel watch
 
@@ -108,9 +108,9 @@ Each time you trim a recording by hand, Aircheck stores 60 seconds of timeline a
 
 After audio matches, auto-trim looks within 25 seconds for the stored 32x18 frames. If the frames land more than 1 second away from the sound, auto-trim refuses to cut and flags the copy as out of sync. Automatic trims never store new training edges, so a bad cut cannot affect later recordings. In leave-one-out tests across 38 manual trims, auto-trim cut 25 cleanly and caught two recordings that were 10 seconds out of sync.
 
-![Trim editor showing 17-frame start and end strips around channel idents and opening titles](docs/images/trim-editor.png)
+![Trim editor showing 17-frame strips around the start and the end of a recording](docs/images/trim-editor.png)
 
-![Trim queue showing an out-of-sync recording held for review and recent automatic trims with first and last frames and undo controls](docs/images/trim-queue.png)
+![Trim queue showing recordings that still have their padding, one with a cut auto-trim was unsure about, one failed and one queued](docs/images/trim-queue.png)
 
 ### Post-trim checks and rerun swaps
 
@@ -176,12 +176,16 @@ uv run aircheck            # starts the web UI on :8080 and watches $SCRATCH_ROO
 
 Key web UI pages and endpoints:
 
-- `/` — library catalog and copy inspection (`/copies/{id}`)
+- `/` — overview: what is recording, what went wrong, and what needs a decision
+- `/catalog` — library catalog and copy inspection (`/copies/{id}`)
 - `/guide` & `/aired` — XMLTV schedule, active recordings, test clips, and airing history
 - `/watch` — continuous EPG-less channel watches, vision probe history, and OpenAI/ChatGPT OAuth connection
 - `/trim` & `/trim/{id}` — manual frame-strip trim editor and automatic trim queue with undo
 - `/shows` & `/episodes` — followed series and unnumbered episode identification
-- `/sources`, `/jobs`, `/downloads`, `/review` — M3U stream sources, background job queue, and manual match review
+- `/review` & `/voice` — manual match review and voice match review
+- `/archive` & `/missing` — imported reference catalogs and wanted films without a source
+- `/publish` — publishing queue and published copies
+- `/sources`, `/jobs`, `/downloads` — M3U stream sources, repeating jobs, and the job queue with download history
 - `GET /health` — JSON health check (database, free disk space, and media mount markers; returns `503` when a marker is missing)
 
 Common CLI commands:

@@ -1,267 +1,209 @@
 {% extends "base.html" %}
-{% block title %}Watch{% endblock %}
+{% block title %}Channel watch{% endblock %}
+{% set confidences = {"high": "High confidence", "medium": "Medium confidence", "low": "Low confidence"} %}
+{% set kinds = {"movie": "Film", "episode": "Episode", "promo": "Promo", "blank": "Blank picture"} %}
+{% macro back_here() %}<input type="hidden" name="next" value="{{ here }}">{% endmacro %}
+{% macro aired(counts) %}{% for name, n in counts %}<span>{{ name }} <b>×{{ n }}</b></span>{{ " · " if not loop.last }}{% endfor %}{% endmacro %}
+{% macro film(a, link) %}{% set name = a.detected_title or "Unknown" %}{% if link %}<a class="name" href="{{ link }}"{% if link.startswith("http") %} target="_blank" rel="noopener"{% endif %}>{{ name }}</a>{% else %}<strong>{{ name }}</strong>{% endif %}{% if a.detected_year %} ({{ a.detected_year }}){% endif %}{% endmacro %}
+{#- One detected film, with its save or cancel button. -#}
+{% macro airing(a) %}
+<div class="slot">
+  {{ ui.slot_time(when(a.started_at), ((a.ended_at or a.last_seen_at) - a.started_at) | span) }}
+  <div class="grow">
+    {{ film(a, a.link) }}
+    <small>{{ a.stream_name }} · {{ confidences.get(a.confidence, a.confidence) }}{% if a.wanted == 1 %} · Wanted{% elif a.wanted_reason %} · {{ a.wanted_reason | capitalize }}{% endif %}</small>
+    <small>Broadcasts: {% if a.broadcasts %}{{ aired(a.broadcasts) }}{% else %}not confirmed{% endif %}</small>
+    {% if a.note %}<small>{{ a.note | scrub }}</small>{% endif %}
+    {% if a.saved_by %}<small>Saves about {{ when(a.saved_by) }}, unless it comes back on</small>
+    {% elif a.status == "watching" and a.keep_requested %}<small>Saves when it ends</small>
+    {% elif a.status == "watching" and a.wanted == 1 and a.auto_record %}<small>Wanted, so it is saved by itself when it ends</small>{% endif %}
+  </div>
+  {{ ui.status("airing", "ending" if a.saved_by else a.status) }}
+  <div class="actions">
+    {% if a.status == "watching" and a.keep_requested %}
+    <form method="post" action="/watch/airings/{{ a.id }}/unsave" {{ ui.confirm("Cancel the save for " ~ (a.detected_title or "this film") ~ "?", "Cancel save") }}>{{ back_here() }}<button>Cancel save</button></form>
+    {% elif a.status != "recorded" and not a.saved_by %}
+    <form method="post" action="/watch/airings/{{ a.id }}/save">{{ back_here() }}<button data-busy="Saving…" title="{{ 'Saves the whole film once it ends' if a.status == 'watching' else 'Joins what is still buffered and files it' }}">{{ "Save when it ends" if a.status == "watching" else "Save film" }}</button></form>
+    {% endif %}
+  </div>
+</div>
+{% endmacro %}
 {% block body %}
-{% macro aired(counts) %}{% for name, n in counts %}<span class="nowrap">{{ name }} <b>×{{ n }}</b></span>{{ ' · ' if not loop.last }}{% endfor %}{% endmacro %}
-<style>
-.form { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px 12px; padding: 14px; }
-.form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
-.form label.wide { grid-column: 1 / -1; }
-.form input, .form select { font: inherit; font-size: 14px; padding: 6px 10px; border-radius: 6px;
-  border: 1px solid var(--line); background: var(--panel); color: var(--ink); min-width: 0; }
-.form .go { grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.form .check { flex-direction: row; align-items: center; gap: 8px; color: var(--ink); }
-.sheet { width: 220px; border-radius: 4px; border: 1px solid var(--line); background: var(--chip); display: block; }
-.strip { display: flex; gap: 8px; overflow-x: auto; margin-top: 8px; }
-.strip a { flex: none; }
-.nowrap { white-space: nowrap; }
-.off { opacity: .6; }
-.live { margin-top: 10px; }
-.live video { width: 100%; max-width: 720px; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; display: block; }
-.search-results { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
-.search-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }
-</style>
-
-<h1>Continuous channel watch</h1>
-<p class="sub">Stream a channel continuously on a dedicated source and identify airing movies visually without an EPG.
-  {% if not vision_ready %}<span class="h-bad">No vision model configured — sign in with ChatGPT below or set GEMINI_API_KEY in .env to enable automatic movie detection.</span>{% endif %}
-</p>
-
-<div class="card" style="padding:12px 14px;margin-bottom:14px">
-  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-    <div>
-      <b>Vision model:</b>
-      {% if openai_status.connected %}
-        <span class="pill on">ChatGPT{% if openai_status.email %} · {{ openai_status.email }}{% endif %}</span>
-        <span class="pill">{{ openai_status.model }}</span>
-        <span class="pill">{{ 'all probes' if openai_status.mode == 'all' else 'verifier only' }}</span>
-        {% if gemini_ready %}<span class="pill">Gemini fallback</span>{% endif %}
-      {% elif openai_key_set %}
-        <span class="pill on">OpenAI API key</span>
-        {% if gemini_ready %}<span class="pill">Gemini fallback</span>{% endif %}
-      {% elif gemini_ready %}
-        <span class="pill on">Gemini</span>
-      {% else %}
-        <span class="pill h-bad">not configured</span>
-      {% endif %}
-    </div>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-      {% if openai_status.connected %}
-      <form class="inline" method="post" action="/watch/openai/config" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-        <select name="model" style="font:inherit;font-size:13px;padding:4px 8px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink)">
-          {% for m in openai_models %}
-          <option value="{{ m }}" {{ 'selected' if m == openai_status.model }}>{{ m }}</option>
-          {% endfor %}
-        </select>
-        <select name="mode" style="font:inherit;font-size:13px;padding:4px 8px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink)">
-          <option value="all" {{ 'selected' if openai_status.mode == 'all' }}>All probes (ChatGPT primary)</option>
-          <option value="verifier" {{ 'selected' if openai_status.mode == 'verifier' }}>Verifier only (Gemini routine)</option>
-        </select>
-        <button>Save</button>
-      </form>
-      <form class="inline" method="post" action="/watch/openai/logout" onsubmit="return confirm('Sign out of ChatGPT?')">
-        <button class="danger">Sign out</button>
-      </form>
-      {% else %}
-      <form class="inline" method="post" action="/watch/openai/start">
-        <button class="primary">Sign in with ChatGPT</button>
-      </form>
-      {% endif %}
-    </div>
-  </div>
-  {% if openai_status.pending and not openai_status.connected %}
-  <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
-    <div class="small" style="margin-bottom:6px">
-      1. <a href="{{ openai_status.pending.auth_url }}" target="_blank" rel="noopener"><b>Open OpenAI Sign in with ChatGPT ↗</b></a> and approve access.<br>
-      2. If you are browsing from another device on your LAN, your browser will redirect to <code>localhost</code> (which won't load on that device) — copy the full URL from the address bar and paste it here:
-    </div>
-    <form method="post" action="/watch/openai/complete" style="display:flex;gap:8px;flex-wrap:wrap">
-      <input type="text" name="callback_url" placeholder="http://localhost:8080/watch/openai/callback?code=…&amp;client_id=oaiapp_…&amp;state=…" required style="flex:1;min-width:260px;font:inherit;font-size:13px;padding:6px 10px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink)">
-      <button class="primary">Complete sign-in</button>
-    </form>
-  </div>
-  {% endif %}
+{% call ui.heading("Channel watch", "Television") %}{{ on }} on{% if broken %} · {{ broken | length }} error{{ "s" if broken | length != 1 }}{% endif %}{% endcall %}
+<div data-part="alerts">
+{% if not vision_ready %}<div class="flash bad">{{ ui.icon("error") }}<span><strong>Films can’t be recognized.</strong> No vision model is set up. Sign in under <a href="#vision">Vision settings</a>, or set a Gemini key.</span></div>{% endif %}
+{% if broken %}<div class="flash bad">{{ ui.icon("error") }}<span><strong>Stream unavailable:</strong> {% for w in broken %}{{ w.stream_name }}{{ ", " if not loop.last }}{% endfor %}</span></div>{% endif %}
+{% if first_gone %}<div class="flash warn">{{ ui.icon("clock") }}<span><strong>{{ unknown_pages.total }} unidentified film{{ "s" if unknown_pages.total != 1 }}.</strong> The first can be saved until {{ when(first_gone) }}. <a href="#unknown">Name {{ "them" if unknown_pages.total != 1 else "it" }}</a></span></div>{% endif %}
+</div>
+<div data-part="saving">
+{% if saving %}
+<section class="saving">
+  {{ ui.section_head("Films being saved") }}
+  {% for a in saving %}{{ airing(a) }}{% endfor %}
+</section>
+{% endif %}
 </div>
 
-<div class="card list">
-{% for item in watches %}{% set w = item.w %}{% set cur = item.current %}
-  <div class="row {{ 'off' if not w.enabled }}">
-    {% if item.sheet_url %}
-    <a href="{{ item.sheet_url }}" target="_blank" title="Latest probe contact sheet">
-      <img class="sheet" src="{{ item.sheet_url }}" alt="Latest probe frames">
-    </a>
-    {% endif %}
-    <div class="grow">
-      <div>
-        <span class="title">{{ w.stream_name }}</span>
-        <span class="pill">{{ w.provider_name }}</span>
-        {% if w.watch_only %}<span class="pill on">reserved</span>{% endif %}
-        <span class="pill {{ 'on' if w.status == 'streaming' else ('h-bad' if w.status == 'error' else '') }}">{{ w.status }}</span>
-        <span class="pill">probe: {{ item.next_interval_s|span }} ({{ item.probe_mode }})</span>
-        <span class="pill">{{ 'auto-record' if w.auto_record else 'detect only' }}</span>
-        {% if not w.enabled %}<span class="pill">paused</span>{% endif %}
-      </div>
-      {% if w.note %}<div class="small h-bad" style="margin-top:4px">{{ w.note }}</div>{% endif %}
-      {% if cur %}
-      <div style="margin-top:8px">
-        <b>Now playing:</b>
-        {% if item.current_link %}<a href="{{ item.current_link }}"{% if item.current_link.startswith('http') %} target="_blank" rel="noopener"{% endif %}>{{ cur.detected_title or 'Unknown' }}</a>{% else %}{{ cur.detected_title or 'Unknown' }}{% endif %}
-        {% if cur.detected_year %} ({{ cur.detected_year }}){% endif %}
-        <span class="pill">{{ cur.confidence }}</span>
-        <span class="pill">{{ cur.probes }} probe{{ 's' if cur.probes != 1 }}</span>
-        {% if cur.wanted == 1 %}<span class="pill on">wanted</span>
-        {% elif cur.wanted == 0 %}<span class="pill">skip: {{ cur.wanted_reason or 'not wanted' }}</span>{% endif %}
-        {% if cur.joined_mid %}<span class="pill">started mid-stream</span>{% endif %}
-        <div class="small muted">started {{ when(cur.started_at) }} · last seen {{ when(cur.last_seen_at) }} · {{ (cur.last_seen_at - cur.started_at)|span }}</div>
-        {% if item.broadcasts %}<div class="small muted">times broadcast: {{ aired(item.broadcasts) }}</div>{% endif %}
-      </div>
-      {% elif item.last_probe %}
-      <div class="small muted" style="margin-top:6px">
-        Last probe ({{ when(item.last_probe.probed_at) }}): {{ item.last_probe.kind }}{% if item.last_probe.title %} — {{ item.last_probe.title }}{% endif %} · {{ item.last_probe.reasoning }}
-      </div>
-      {% else %}
-      <div class="small muted" style="margin-top:6px">Waiting for first completed segment to probe…</div>
-      {% endif %}
-      <div class="small muted" style="margin-top:4px">{{ item.segments }} segment{{ 's' if item.segments != 1 }} buffered{% if w.last_probe_at %} · last probed {{ when(w.last_probe_at) }}{% endif %}</div>
-      <div class="live" id="live-{{ w.id }}" hidden>
-        <video controls playsinline></video>
-        <div class="small muted live-note">Plays from the watch's own buffer, about 1–2 minutes behind live; it opens no extra connection.</div>
-      </div>
+{% call ui.details("Add channel", not watched, id="add") %}
+<form method="post" action="/watch" id="add-watch">
+  <div class="fields">
+    <label class="field">Stream source
+      <select name="source_id" id="w-source" required>
+        {% for s in providers %}<option value="{{ s.id }}">{{ s.name }}{{ " (watch only)" if s.watch_only }}</option>{% endfor %}
+      </select></label>
+    <div class="field"><label for="w-query">Find channel</label>
+      <div class="actions"><input type="text" id="w-query" placeholder="Part of its name"><button type="button" id="w-search">Search</button></div></div>
+    <div id="w-results" role="status"></div>
+    <label class="field">Stream name <input type="text" name="stream_name" id="w-name" required></label>
+    <label class="field">Stream URL <input type="text" name="stream_url" id="w-url" placeholder="http://…" autocomplete="off" required></label>
+  </div>
+  <details><summary>Advanced</summary>
+    <div class="fields">
+      <label class="field">Check interval (seconds) <input type="number" name="probe_interval_s" min="60" max="1800" value="300"></label>
+      <label class="field">Keep buffer (hours) <input type="number" name="keep_hours" min="2" max="48" value="12"></label>
+      <label class="check"><input type="checkbox" name="reserve_provider" value="1" checked> <span>Reserve the source for watching<small>Scheduled recordings will skip it.</small></span></label>
+      <label class="check"><input type="checkbox" name="auto_record" value="1" checked> <span>Save wanted films<small>They are saved and filed when they end.</small></span></label>
+    </div>
+  </details>
+  <button class="primary" data-busy="Adding…">Add channel</button>
+</form>
+{% endcall %}
+
+{% if watched > pages.size or filtered %}
+<div class="channel-filter">
+{% call ui.filter_bar("/watch", q, "Find a channel", "/watch" if filtered) %}
+  {{ ui.select("state", "State", states.items(), state) }}
+  {{ ui.select("sort", "Sort by", sorts.items(), sort) }}
+{% endcall %}
+{{ ui.pager(pages, "channel") }}
+</div>
+{% endif %}
+<div id="channels">
+{% for item in watches %}{% set w = item.w %}{% set cur = item.current %}{% set last = item.last_probe %}
+<article class="channel" id="watch-{{ w.id }}">
+  <div class="channel-main">
+    <div class="channel-sheet" data-part="sheet-{{ w.id }}">{% if item.sheet_url %}<a href="{{ item.sheet_url }}" target="_blank"><img src="{{ item.sheet_url }}" alt="Frames of the last check on {{ w.stream_name }}"></a>{% else %}<span class="muted">No frames yet</span>{% endif %}</div>
+    <div class="grow" data-part="channel-{{ w.id }}">
+      <div class="spread"><b>{{ w.stream_name }}</b>{{ ui.status("stream", "paused" if not w.enabled else w.status) }}</div>
+      <h2>{% if cur %}{{ film(cur, item.current_link) }}{% elif last and last.title %}{{ last.title }}{% elif last %}{{ kinds.get(last.kind, "Not identified") }}{% else %}Waiting for the first check{% endif %}</h2>
+      <small>
+        {%- if cur %}{{ confidences.get(cur.confidence, cur.confidence) }} · {% if cur.wanted == 1 %}Wanted · {% elif cur.wanted == 0 %}{{ (cur.wanted_reason or "not wanted") | capitalize }} · {% endif %}On since {{ when(cur.started_at) }}, last seen {{ when(cur.last_seen_at) }}
+        {%- elif last %}{% if last.title %}{{ kinds.get(last.kind, "Not identified") }} · {% endif %}Checked {{ when(last.probed_at) }}{% endif -%}
+      </small>
+      {% if w.note and w.enabled %}<small class="{{ 'bad' if w.status == 'error' else 'warn' }}">{{ (w.note | scrub).splitlines()[0] }}</small>{% endif %}
+      <details><summary>Channel details</summary>
+        <div class="inside">
+          <dl class="facts">
+            <dt>Source</dt><dd>{{ w.provider_name }}{% if w.watch_only %}, reserved for watching{% endif %}</dd>
+            <dt>Wanted films</dt><dd>{{ "Saved by themselves" if w.auto_record else "Only recognized, not saved" }}</dd>
+            <dt>Checks</dt><dd>Every {{ item.next_interval_s | span }} now ({{ item.probe_mode }}){% if w.last_probe_at %}, last {{ when(w.last_probe_at) }}{% endif %}</dd>
+            <dt>Buffer</dt><dd>{{ item.segments }} segment{{ "s" if item.segments != 1 }}, kept {{ w.keep_hours }} hours</dd>
+            {% if cur %}<dt>This film</dt><dd>Seen in {{ cur.probes }} check{{ "s" if cur.probes != 1 }} over {{ (cur.last_seen_at - cur.started_at) | span }}{% if cur.joined_mid %}, was already on when the watch began{% endif %}</dd>{% endif %}
+            {% if item.broadcasts %}<dt>Broadcasts</dt><dd>{{ aired(item.broadcasts) }}</dd>{% endif %}
+            {% if last and last.reasoning %}<dt>Last check</dt><dd>{{ last.reasoning | scrub }}</dd>{% endif %}
+          </dl>
+          {% if w.note and w.enabled %}<pre class="log">{{ w.note | scrub }}</pre>{% endif %}
+          <p><a href="/watch?watch_id={{ w.id }}#films">Films and checks of this channel</a></p>
+          <div class="actions">
+            {% if w.enabled %}<form method="post" action="/watch/{{ w.id }}/toggle"{% if w.saving %} {{ ui.confirm("Pause " ~ w.stream_name ~ "? This can interrupt the film being saved.", "Pause watch") }}{% endif %}>{{ back_here() }}<button>Pause</button></form>{% endif %}
+            <form method="post" action="/watch/{{ w.id }}/delete" {{ ui.confirm("Remove the watch for " ~ w.stream_name ~ "? Monitoring will stop.", "Remove watch") }}>{{ back_here() }}<button>Remove watch</button></form>
+          </div>
+        </div>
+      </details>
     </div>
     <div class="actions">
       {% if w.enabled %}
-      <button type="button" class="live-toggle" data-wid="{{ w.id }}">Watch live</button>
-      <form class="inline" method="post" action="/watch/{{ w.id }}/probe">
-        <button>Probe now</button>
-      </form>
+      <button type="button" class="live-toggle" data-wid="{{ w.id }}">{{ ui.icon("play") }}<span>Watch live</span></button>
+      <form method="post" action="/watch/{{ w.id }}/probe">{{ back_here() }}<button data-busy="Asking…">Check now</button></form>
+      {% else %}
+      <form method="post" action="/watch/{{ w.id }}/toggle">{{ back_here() }}<button>Resume</button></form>
       {% endif %}
-      <form class="inline" method="post" action="/watch/{{ w.id }}/toggle">
-        <button>{{ 'Pause' if w.enabled else 'Resume' }}</button>
-      </form>
-      <form class="inline" method="post" action="/watch/{{ w.id }}/delete" onsubmit="return confirm('Remove watch for {{ w.stream_name }}?')">
-        <button class="danger">Remove</button>
-      </form>
     </div>
   </div>
+  <div class="live" id="live-{{ w.id }}" hidden>
+    <video controls playsinline aria-label="{{ w.stream_name }}, live"></video>
+    <small class="live-note" role="status">About 1–2 minutes behind live. Uses the existing connection.</small>
+  </div>
+</article>
 {% else %}
-  <div class="empty">No continuous channel watches yet. Add one below.</div>
+<p class="empty">{% if filtered %}No channels match these filters.{% else %}No channels yet.{% endif %}</p>
 {% endfor %}
 </div>
+{{ ui.pager(pages, "channel", bottom=true) }}
 
-{% if unknowns %}
-<h2 id="unknown">Not identified</h2>
-<p class="sub">Long enough for a film, but nobody could tell what was on. If the frames show one you want, paste its TMDB link to save it.</p>
-<div class="card list">
-{% for u in unknowns %}
-  <div class="row">
-    <div class="grow" style="min-width:0">
-      <span class="title">{{ u.stream_name }}</span>
-      <span class="pill">{{ (u.ended_at - u.started_at)|span }}</span>
-      <div class="small muted">{{ when(u.started_at) }} to {{ when(u.ended_at) }} · can be saved until {{ when(u.until) }}</div>
-      <div class="strip">
-        {% for f in u.sheets %}
-        <a href="{{ f.url }}" target="_blank"><img class="sheet" loading="lazy" src="{{ f.url }}" alt="Frames around {{ when(f.at) }}"><span class="small muted">{{ when(f.at) }}{% if f.guess %} · guess: {{ f.guess }}{% endif %}</span></a>
-        {% endfor %}
-      </div>
+<section class="section" id="unknown" data-part="unknown">
+  {{ ui.section_head("Not identified") }}
+  {% if unknowns %}
+  <p class="lead">Long enough for a film, but nobody could tell what was on. If the frames show one you want, paste its TMDB link to save it.</p>
+  {% for u in unknowns %}
+  <article class="unknown">
+    <div class="spread"><strong>{{ u.stream_name }}</strong><span class="status warn">{{ ui.icon("clock") }}Until {{ when(u.until) }}</span></div>
+    <small>{{ when(u.started_at) }} to {{ when(u.ended_at) }} · {{ (u.ended_at - u.started_at) | span }}</small>
+    {% if u.sheets %}
+    <div class="sheets">
+      {% for f in u.sheets %}<a href="{{ f.url }}" target="_blank"><img loading="lazy" src="{{ f.url }}" alt="Frames around {{ when(f.at) }}"><small>{{ when(f.at) }}{% if f.guess %} · Guess: {{ f.guess }}{% endif %}</small></a>{% endfor %}
     </div>
+    {% else %}<p class="muted">No frames were kept.</p>{% endif %}
     <div class="actions">
-      <form class="inline" method="post" action="/watch/unknown/{{ u.id }}/save">
+      <form class="actions" method="post" action="/watch/unknown/{{ u.id }}/save">{{ back_here() }}
         <input type="text" name="tmdb_id" placeholder="TMDB link or ID" aria-label="TMDB link or ID" required>
-        <button title="Join buffered segments and send to ingest">Save</button>
-      </form>
-      <form class="inline" method="post" action="/watch/unknown/{{ u.id }}/dismiss">
-        <button>Dismiss</button>
-      </form>
+        <button data-busy="Saving…" title="Joins what is still buffered and files it">Save film</button></form>
+      <form method="post" action="/watch/unknown/{{ u.id }}/dismiss">{{ back_here() }}<button>Dismiss</button></form>
+      <small>Dismissing takes it off this list.</small>
     </div>
-  </div>
-{% endfor %}
-</div>
-{% endif %}
+  </article>
+  {% endfor %}
+  {{ ui.pager(unknown_pages, "stretch", many="stretches", bottom=true) }}
+  {% else %}<p class="empty">No buffered films to identify.</p>{% endif %}
+</section>
 
-<h2>Add a channel watch</h2>
-<form class="form card" method="post" action="/watch" id="add-watch">
-  <label>Stream source
-    <select name="source_id" id="w-source" required>
-      {% for s in providers %}
-      <option value="{{ s.id }}">{{ s.name }} ({{ s.kind }}{{ ', watch-only' if s.watch_only else '' }})</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label>Search live streams in playlist
-    <div style="display:flex;gap:6px">
-      <input type="text" id="w-query" placeholder="e.g. Kids Cinema" style="flex:1">
-      <button type="button" id="w-search">Search</button>
+<section class="section" id="films" data-part="history">
+  {{ ui.section_head("History" ~ (" · " ~ scoped.stream_name if scoped else ""), "/watch#films" if scoped, "All channels") }}
+  {% call ui.details("Detected films · " ~ airing_pages.total, airings_open) %}
+    {% for a in airings %}{{ airing(a) }}{% else %}<p class="muted">No other films detected.</p>{% endfor %}
+    {{ ui.pager(airing_pages, "film", bottom=true) }}
+  {% endcall %}
+  {% call ui.details("Check history · " ~ probe_pages.total, probes_open) %}
+    {% for p in probes %}
+    <div class="slot">
+      {{ ui.slot_time(when(p.probed_at)) }}
+      <div class="grow">
+        <strong>{{ p.title or kinds.get(p.kind, "Not identified") }}</strong>{% if p.year %} ({{ p.year }}){% endif %}
+        <small>{{ p.stream_name }}{% if p.title %} · {{ kinds.get(p.kind, p.kind) }}{% endif %}{% if p.confidence %} · {{ confidences.get(p.confidence, p.confidence) }}{% endif %}</small>
+        {% if p.reasoning %}<small>{{ p.reasoning | scrub }}</small>{% endif %}
+      </div>
+      {% if p.sheet_url %}<a href="{{ p.sheet_url }}" target="_blank">Frames</a>{% endif %}
     </div>
-  </label>
-  <div class="search-results" id="w-results"></div>
-  <label>Stream name <input type="text" name="stream_name" id="w-name" placeholder="Kids Cinema HD" required></label>
-  <label class="wide">Stream URL <input type="text" name="stream_url" id="w-url" placeholder="http://tuner.local/channel/1.ts" required></label>
-  <label>Probe interval (seconds) <input type="number" name="probe_interval_s" min="60" max="1800" value="300"></label>
-  <label>Keep buffer (hours) <input type="number" name="keep_hours" min="2" max="48" value="12"></label>
-  <label class="check"><input type="checkbox" name="reserve_provider" value="1" checked> Reserve source for watching only (skip in scheduled recordings)</label>
-  <label class="check"><input type="checkbox" name="auto_record" value="1" checked> Auto-record &amp; ingest wanted movies</label>
-  <div class="go"><button class="primary">Start watching</button></div>
-</form>
+    {% else %}<p class="muted">No checks yet.</p>{% endfor %}
+    {{ ui.pager(probe_pages, "check", bottom=true) }}
+  {% endcall %}
+</section>
 
-{% if airings %}
-<h2>Detected movies</h2>
-<div class="card">
-<table class="hist">
-  <tr><th>Channel</th><th>Movie</th><th>Started</th><th>Duration</th><th title="Broadcasts of this film seen on each watched channel, this one included">Times broadcast</th><th>Status</th><th></th></tr>
-  {% for a in airings %}
-  <tr>
-    <td class="small">{{ a.stream_name }}</td>
-    <td>
-      {% if a.link %}<a href="{{ a.link }}"{% if a.link.startswith('http') %} target="_blank" rel="noopener"{% endif %}><b>{{ a.detected_title or 'Unknown' }}</b></a>{% else %}<b>{{ a.detected_title or 'Unknown' }}</b>{% endif %}
-      {% if a.detected_year %} ({{ a.detected_year }}){% endif %}
-      <span class="pill">{{ a.confidence }}</span>
-      {% if a.wanted == 1 %}<span class="pill on">wanted</span>{% endif %}
-      {% if a.note %}<div class="small muted">{{ a.note }}</div>{% endif %}
-    </td>
-    <td class="small">{{ when(a.started_at) }}</td>
-    <td class="small num">{{ ((a.ended_at or a.last_seen_at) - a.started_at)|span }}</td>
-    <td class="small">{% if a.broadcasts %}{{ aired(a.broadcasts) }}{% else %}<span class="muted">not confirmed</span>{% endif %}</td>
-    <td class="small"><span class="pill {{ 'on' if a.status in ('watching', 'recorded') else '' }}">{{ 'ended' if a.saved_by else a.status }}</span></td>
-    <td class="r">
-      {% if a.saved_by %}
-      <span class="small muted">saves about {{ when(a.saved_by) }}, unless it comes back on</span>
-      {% endif %}
-      {% if a.status == 'watching' and a.keep_requested %}
-      {% if not a.saved_by %}<span class="small muted">saves when it ends</span>{% endif %}
-      <form class="inline" method="post" action="/watch/airings/{{ a.id }}/unsave">
-        <button title="Don't save it after all">Cancel</button>
-      </form>
-      {% elif a.status != 'recorded' and not a.saved_by %}
-      <form class="inline" method="post" action="/watch/airings/{{ a.id }}/save">
-        <button title="{{ 'Save the whole film once it ends' if a.status == 'watching' else 'Join buffered segments and send to ingest' }}">Save</button>
-      </form>
-      {% endif %}
-    </td>
-  </tr>
-  {% endfor %}
-</table>
-</div>
-{% endif %}
-
-{% if probes %}
-<h2>Recent probes</h2>
-<div class="card">
-<table class="hist">
-  <tr><th>Time</th><th>Channel</th><th>Detection</th><th>Reasoning</th><th>Frames</th></tr>
-  {% for p in probes %}
-  <tr>
-    <td class="small">{{ when(p.probed_at) }}</td>
-    <td class="small">{{ p.stream_name }}</td>
-    <td class="small">
-      <b>{{ p.kind }}</b>{% if p.title %}: {{ p.title }}{% endif %}{% if p.year %} ({{ p.year }}){% endif %}
-      <span class="pill">{{ p.confidence }}</span>
-    </td>
-    <td class="small muted">{{ p.reasoning }}</td>
-    <td class="small">{% if p.sheet_url %}<a href="{{ p.sheet_url }}" target="_blank">sheet</a>{% endif %}</td>
-  </tr>
-  {% endfor %}
-</table>
-</div>
-{% endif %}
+{% set st = openai_status %}
+{% call ui.details("Vision settings", (st.pending and not st.connected) or not vision_ready, id="vision") %}
+  <p>{% if st.connected %}Connected to ChatGPT{% if st.email %} as {{ st.email }}{% endif %}.{% elif openai_key_set %}Using an OpenAI API key.{% elif gemini_ready %}Using Gemini.{% else %}Not configured.{% endif %}{% if gemini_ready and (st.connected or openai_key_set) %} Gemini takes over when it fails.{% endif %}</p>
+  {% if st.connected %}
+  <form method="post" action="/watch/openai/config">
+    <div class="fields">
+      <label class="field">Model <select name="model">{% for m in openai_models %}<option value="{{ m }}"{{ ' selected' if m == st.model }}>{{ m }}</option>{% endfor %}</select></label>
+      <label class="field">Used for <select name="mode">
+        <option value="all"{{ ' selected' if st.mode == 'all' }}>All checks</option>
+        <option value="verifier"{{ ' selected' if st.mode == 'verifier' }}>Second opinions only, Gemini does the rest</option></select></label>
+    </div>
+    <button>Save settings</button>
+  </form>
+  <form method="post" action="/watch/openai/logout" {{ ui.confirm("Sign out of ChatGPT? Checks using this account will stop.", "Sign out") }}><button>Sign out</button></form>
+  {% else %}
+  <form method="post" action="/watch/openai/start"><button>Sign in with ChatGPT</button></form>
+  {% if st.pending %}
+  <p>1. <a href="{{ st.pending.auth_url }}" target="_blank" rel="noopener">Open sign-in link</a> and approve access.<br>2. On another device the browser ends on a <code>localhost</code> page that doesn’t load. Copy that page’s full address and paste it here.</p>
+  <form method="post" action="/watch/openai/complete">
+    <label class="field">Address after signing in <input type="text" name="callback_url" placeholder="http://localhost:8080/watch/openai/callback?code=…" autocomplete="off" required></label>
+    <button class="primary">Complete sign-in</button>
+  </form>
+  {% endif %}
+  {% endif %}
+{% endcall %}
 
 <script>
 let hlsLoading = null;
@@ -275,7 +217,7 @@ function loadHls() {
   });
   return hlsLoading;
 }
-const LIVE_DEFAULT_NOTE = "Plays from the watch's own buffer, about 1–2 minutes behind live; it opens no extra connection.";
+const LIVE_DEFAULT_NOTE = 'About 1–2 minutes behind live. Uses the existing connection.';
 const players = new Map();
 function stopPlayer(wid, box, video, btn) {
   players.get(wid)?.();
@@ -284,95 +226,145 @@ function stopPlayer(wid, box, video, btn) {
   video.removeAttribute('src');
   video.load();
   box.hidden = true;
-  btn.textContent = 'Watch live';
+  btn.querySelector('span').textContent = 'Watch live';
 }
-for (const btn of document.querySelectorAll('.live-toggle')) {
-  btn.addEventListener('click', async () => {
-    const wid = btn.dataset.wid;
-    const box = document.getElementById(`live-${wid}`);
-    const video = box.querySelector('video');
-    const note = box.querySelector('.live-note');
-    if (!box.hidden) {
-      stopPlayer(wid, box, video, btn);
+// What to do when it can't play here: the playlist opens in any video player.
+function cannotPlay(note, src, why) {
+  const link = document.createElement('a');
+  link.href = src;
+  link.textContent = 'Open the playlist';
+  note.replaceChildren(`${why} `, link);
+}
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('.live-toggle');
+  if (!btn) return;
+  const wid = btn.dataset.wid;
+  const box = document.getElementById(`live-${wid}`);
+  const video = box.querySelector('video');
+  const note = box.querySelector('.live-note');
+  if (!box.hidden) {
+    stopPlayer(wid, box, video, btn);
+    return;
+  }
+  box.hidden = false;
+  btn.querySelector('span').textContent = 'Close player';
+  note.textContent = LIVE_DEFAULT_NOTE;
+  const src = `/watch/${wid}/live.m3u8`;
+  try {
+    // Safari plays HLS natively without loading hls.js or hitting ManagedMediaSource quirks.
+    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      const onErr = () => {
+        note.textContent = 'Playback stopped (stream unavailable or decode error).';
+      };
+      video.addEventListener('error', onErr);
+      players.set(wid, () => video.removeEventListener('error', onErr));
+      video.src = src;
+      video.play().catch(() => {});
       return;
     }
-    box.hidden = false;
-    btn.textContent = 'Stop watching';
-    note.textContent = LIVE_DEFAULT_NOTE;
-    const src = `/watch/${wid}/live.m3u8`;
-    try {
-      // Safari plays HLS natively without loading hls.js or hitting ManagedMediaSource quirks.
-      if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        const onErr = () => {
-          note.textContent = 'Playback stopped (stream unavailable or decode error).';
-        };
-        video.addEventListener('error', onErr);
-        players.set(wid, () => video.removeEventListener('error', onErr));
-        video.src = src;
-        video.play().catch(() => {});
-        return;
-      }
-      const Hls = await loadHls();
-      if (box.hidden) return;
-      if (!Hls.isSupported()) {
-        note.textContent = 'This browser cannot play HLS.';
-        return;
-      }
-      const hls = new Hls({
-        liveSyncDurationCount: 2,
-        liveMaxLatencyDurationCount: 4,
-        maxBufferLength: 130,
-        maxMaxBufferLength: 180,
-        maxBufferSize: 200 * 1000 * 1000,
-        backBufferLength: 60,
-        fragLoadingTimeOut: 30000,
-        manifestLoadingTimeOut: 15000,
-      });
-      let netRetries = 0;
-      let mediaRetries = 0;
-      let retryTimer = null;
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        video.play().catch(() => {});
-      });
-      hls.on(Hls.Events.FRAG_BUFFERED, () => {
-        netRetries = 0;
-        mediaRetries = 0;
-        note.textContent = LIVE_DEFAULT_NOTE;
-      });
-      hls.on(Hls.Events.ERROR, (_, d) => {
-        console.warn('watch live hls error:', d.type, d.details, d);
-        if (!d.fatal) return;
-        if (d.response?.code === 404) {
-          note.textContent = 'Nothing buffered yet: wait for the first minute to finish.';
-          hls.destroy();
-          return;
-        }
-        if (d.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 3) {
-          netRetries += 1;
-          note.textContent = `Reconnecting (${d.details})…`;
-          retryTimer = setTimeout(() => hls.startLoad(), 2000);
-          return;
-        }
-        if (d.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 3) {
-          mediaRetries += 1;
-          note.textContent = `Recovering playback (${d.details})…`;
-          hls.recoverMediaError();
-          return;
-        }
-        note.textContent = `Playback stopped (${d.details}).`;
-        hls.destroy();
-      });
-      hls.loadSource(src);
-      hls.attachMedia(video);
-      players.set(wid, () => {
-        if (retryTimer) clearTimeout(retryTimer);
-        hls.destroy();
-      });
-    } catch (e) {
-      note.textContent = e.message;
+    const Hls = await loadHls();
+    if (box.hidden) return;
+    if (!Hls.isSupported()) {
+      cannotPlay(note, src, 'This browser can’t play the channel.');
+      return;
     }
-  });
+    const hls = new Hls({
+      liveSyncDurationCount: 2,
+      liveMaxLatencyDurationCount: 4,
+      maxBufferLength: 130,
+      maxMaxBufferLength: 180,
+      maxBufferSize: 200 * 1000 * 1000,
+      backBufferLength: 60,
+      fragLoadingTimeOut: 30000,
+      manifestLoadingTimeOut: 15000,
+    });
+    let netRetries = 0;
+    let mediaRetries = 0;
+    let retryTimer = null;
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      video.play().catch(() => {});
+    });
+    hls.on(Hls.Events.FRAG_BUFFERED, () => {
+      netRetries = 0;
+      mediaRetries = 0;
+      note.textContent = LIVE_DEFAULT_NOTE;
+    });
+    hls.on(Hls.Events.ERROR, (_, d) => {
+      console.warn('watch live hls error:', d.type, d.details, d);
+      if (!d.fatal) return;
+      if (d.response?.code === 404) {
+        note.textContent = 'Nothing buffered yet: wait for the first minute to finish.';
+        hls.destroy();
+        return;
+      }
+      if (d.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 3) {
+        netRetries += 1;
+        note.textContent = `Reconnecting (${d.details})…`;
+        retryTimer = setTimeout(() => hls.startLoad(), 2000);
+        return;
+      }
+      if (d.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 3) {
+        mediaRetries += 1;
+        note.textContent = `Recovering playback (${d.details})…`;
+        hls.recoverMediaError();
+        return;
+      }
+      note.textContent = `Playback stopped (${d.details}).`;
+      hls.destroy();
+    });
+    hls.loadSource(src);
+    hls.attachMedia(video);
+    players.set(wid, () => {
+      if (retryTimer) clearTimeout(retryTimer);
+      hls.destroy();
+    });
+  } catch (e) {
+    cannotPlay(note, src, `${e.message}.`);
+  }
+});
+
+// While a channel plays, a form on this page is sent without leaving it, and only the
+// parts around the player are renewed: pressing "Check now" doesn't stop the picture.
+// Runs after app.js has asked its question and held back a second click.
+function renew(fresh, sent) {
+  const playing = [...players.keys()].map((wid) => document.getElementById(`watch-${wid}`));
+  if (playing.some((card) => !fresh.getElementById(card.id))) return false;
+  for (const old of document.querySelectorAll('[data-part]')) {
+    // Something typed in another form of this part would be lost.
+    const typed = [...old.querySelectorAll('input[type=text]')]
+      .some((i) => i.form !== sent && i.value !== i.defaultValue);
+    if (typed) continue;
+    const next = fresh.querySelector(`[data-part="${old.dataset.part}"]`);
+    if (!next) { old.remove(); continue; }
+    const open = [...old.querySelectorAll('details')].map((d) => d.open);
+    next.querySelectorAll('details').forEach((d, i) => { d.open ||= !!open[i]; });
+    old.replaceWith(next);
+  }
+  for (const card of fresh.querySelectorAll('#channels > .channel')) {
+    if (!document.getElementById(card.id)) document.getElementById('channels').append(card);
+  }
+  for (const card of document.querySelectorAll('#channels > .channel')) {
+    if (!fresh.getElementById(card.id)) card.remove();
+  }
+  document.querySelectorAll('.flash[role]').forEach((f) => f.remove());
+  const said = fresh.querySelector('main > .flash[role]');
+  if (said) playing[0].before(said);
+  return true;
 }
+window.addEventListener('submit', async (e) => {
+  const form = e.target;
+  if (!players.size || e.defaultPrevented || form.method !== 'post' || form.action.includes('/openai/')) return;
+  e.preventDefault();
+  const body = new URLSearchParams(new FormData(form, e.submitter));
+  try {
+    const r = await fetch(form.action, { method: 'POST', body });
+    const fresh = new DOMParser().parseFromString(await r.text(), 'text/html');
+    if (!r.ok || !renew(fresh, form)) location.href = r.ok ? r.url : '/watch';
+  } catch {
+    location.href = '/watch';
+  }
+  window.dispatchEvent(new Event('pageshow')); // app.js frees the buttons again
+});
 
 document.getElementById('w-search')?.addEventListener('click', async () => {
   const sid = document.getElementById('w-source').value;
@@ -388,7 +380,7 @@ document.getElementById('w-search')?.addEventListener('click', async () => {
     box.innerHTML = '';
     for (const s of data.streams) {
       const row = document.createElement('div');
-      row.className = 'search-item';
+      row.className = 'item';
       const info = document.createElement('span');
       info.textContent = s.name + (s.group ? ` (${s.group})` : '');
       const btn = document.createElement('button');
@@ -396,7 +388,9 @@ document.getElementById('w-search')?.addEventListener('click', async () => {
       btn.textContent = 'Use';
       btn.addEventListener('click', () => {
         document.getElementById('w-name').value = s.name;
-        document.getElementById('w-url').value = s.url;
+        const url = document.getElementById('w-url');
+        url.type = 'password'; // the address may hold a login
+        url.value = s.url;
       });
       row.append(info, btn);
       box.append(row);

@@ -32,7 +32,7 @@ import httpx
 
 from . import jobs
 from .config import Settings
-from .normalize import strip_diacritics
+from .normalize import fold, strip_diacritics
 
 log = logging.getLogger(__name__)
 
@@ -2303,12 +2303,66 @@ def maybe_enqueue_auto(
     return None
 
 
+def summary(conn: sqlite3.Connection, settings: Settings) -> dict[str, Any]:
+    """The overview's few numbers and running jobs, without dashboard()'s row per copy."""
+    from .services import next_publish_start
+
+    films, published = conn.execute(
+        """SELECT count(DISTINCT c.title_id),
+                  count(DISTINCT CASE WHEN pc.copy_id IS NOT NULL THEN c.title_id END)
+           FROM copies c JOIN titles t ON t.id = c.title_id
+           LEFT JOIN published_copies pc ON pc.copy_id = c.id
+           WHERE t.kind = 'movie'
+             AND ((c.health <> 'bad' AND c.needs_trim = 0) OR pc.copy_id IS NOT NULL)"""
+    ).fetchone()
+    running = []
+    for j in conn.execute(
+        """SELECT j.type, j.progress, j.started_at, c.id AS copy_id,
+                  t.title_sq, t.title_en, t.original_title
+           FROM jobs j LEFT JOIN copies c ON c.id = json_extract(j.payload, '$.copy_id')
+           LEFT JOIN titles t ON t.id = c.title_id
+           WHERE j.status = 'running' AND j.type IN ('publish', 'publish_upload')
+           ORDER BY j.type, j.id"""
+    ):
+        try:
+            pct = json.loads(j["progress"] or "{}").get("pct")
+        except ValueError:
+            pct = None
+        running.append(
+            {
+                "copy_id": j["copy_id"],
+                "title": j["title_sq"] or j["title_en"] or j["original_title"] or "A deleted copy",
+                "stage": "Uploading" if j["type"] == "publish_upload" else "Encoding",
+                "pct": None if pct is None else max(0, min(100, int(pct))),
+                "started_at": j["started_at"],
+            }
+        )
+    queued = conn.execute(
+        """SELECT count(*) FROM jobs
+           WHERE status = 'queued' AND type IN ('publish', 'publish_upload')"""
+    ).fetchone()[0]
+    max_gb = get_max_gb(conn)
+    return {
+        "films": films,
+        "published": published,
+        "running": running,
+        "queued": queued,
+        "used_gb": total_published_bytes(conn) / 1e9,
+        "max_gb": max_gb,
+        "over_cap": over_storage_cap(conn, max_gb),
+        "paused": is_paused(conn),
+        "auto": is_auto(conn),
+        "next_window": next_publish_start(settings),
+    }
+
+
 def dashboard(
     conn: sqlite3.Connection,
     settings: Settings,
     *,
     filter_mode: str = "all",
     q: str = "",
+    sort: str = "status",
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Build summary metrics and filterable movie-copy rows for the /publish UI."""
@@ -2427,7 +2481,7 @@ def dashboard(
     queued_count = queued_encode_count + queued_upload_count
 
     site_base = settings.publish_site_url.rstrip("/")
-    needle = q.strip().casefold()
+    needle = fold(q.strip())
 
     published_movie_ids: set[int] = set()
     published_copy_count = 0
@@ -2468,9 +2522,9 @@ def dashboard(
             continue
 
         if needle:
-            haystack = " ".join(
-                str(x) for x in (title_sq, title_en, original_title, studio, year or "")
-            ).casefold()
+            haystack = fold(
+                " ".join(str(x) for x in (title_sq, title_en, original_title, studio, year or ""))
+            )
             if needle not in haystack:
                 continue
 
@@ -2502,13 +2556,12 @@ def dashboard(
         )
 
     status_rank = {"running": 0, "queued": 1, "failed": 2, "unpublished": 3, "published": 4}
-    items.sort(
-        key=lambda x: (
-            status_rank.get(x["status"], 9),
-            x["display_title"].casefold(),
-            x["copy_id"],
-        )
-    )
+    first = {
+        "title": lambda x: 0,
+        "year": lambda x: x["year"] or 9999,
+        "size": lambda x: -x["size_bytes"],
+    }.get(sort, lambda x: status_rank.get(x["status"], 9))
+    items.sort(key=lambda x: (first(x), fold(x["display_title"]), x["copy_id"]))
 
     total_bytes = total_published_bytes(conn)
     used_gb = total_bytes / 1e9

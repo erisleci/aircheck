@@ -1,31 +1,40 @@
 {% extends "base.html" %}
 {% block title %}Catalog{% endblock %}
+{% macro dub(c) %}{{ "Unknown studio" if c.dub_label == "unknown" else c.dub_label }}{% endmacro %}
+{% macro open_url(c) %}/copies/{{ c.id }}?back_to={{ pages.url(pages.number) | urlencode }}{% endmacro %}
 {% block body %}
-<h1>Catalog</h1>
-<p class="sub">{{ counts.films }} films in the library.</p>
-<form class="search" method="get" action="/">
-  <input type="search" name="q" value="{{ q }}" placeholder="Search by Albanian or English title">
-  <button>Search</button>
-</form>
-<div class="card list">
-{% for f in films %}
-  <div class="row">
-    {% if f.t.poster_url %}<img class="poster" src="{{ f.t.poster_url }}" alt="" loading="lazy">{% else %}<div class="poster"></div>{% endif %}
-    <div class="grow">
-      <div class="title">{{ f.name }}{% if f.t.year %} <span class="muted">({{ f.t.year }})</span>{% endif %}</div>
-      {% if f.t.title_en and f.t.title_en != f.name %}<div class="muted small">{{ f.t.title_en }}</div>{% endif %}
-      <div class="chips">
-      {% for c in f.copies %}
-        <a class="chip" href="/copies/{{ c.id }}">{{ c.dub_label }} · {% if c.height %}{{ c.height }}p{% endif %}
-          · <span class="h-{{ c.health }}">{{ c.health }}</span>{% if c.audio_lang and c.audio_lang != 'sq' %} · {{ c.audio_lang }}{% endif %}</a>
-      {% endfor %}
-      {% if f.t.other_dub %}<span class="chip">wants another dub</span>{% endif %}
-      {% if f.t.tmdb_id %}<a class="chip" href="https://www.themoviedb.org/movie/{{ f.t.tmdb_id }}" target="_blank" rel="noopener">TMDB</a>{% endif %}
-      </div>
-    </div>
-  </div>
+{% call ui.heading("Catalog", "Library") %}{{ counts.films }} films{% endcall %}
+{% call ui.filter_bar("/catalog", q, "Search film titles", "/catalog" if filtered) %}
+  {{ ui.select("health", "Health", healths.items(), health) }}
+  <select name="studio" aria-label="Dub studio">
+    <option value="">All studios</option>
+    {% for s in studios %}<option value="{{ s }}"{{ ' selected' if s == studio }}>{{ "Unknown studio" if s == "unknown" else s }}</option>{% endfor %}
+  </select>
+  {{ ui.select("sort", "Sort by", sorts.items(), sort) }}
+{% endcall %}
+{% if films %}
+{{ ui.pager(pages, "film") }}
+<table class="table catalog">
+  <thead><tr><th scope="col">Film</th><th scope="col">Year</th><th scope="col">Dub studio</th><th scope="col">Video</th><th scope="col">Health</th></tr></thead>
+  <tbody>
+  {% for f in films %}
+  <tr>
+    <td>{% call ui.media(f.name, f.t.title_en if f.t.title_en != f.name, f.t.poster_url, open_url(f.shown), sq=f.t.title_sq) %}{% if f.t.other_dub %}<small>Another dub wanted</small>{% endif %}{% endcall %}</td>
+    <td>{{ f.t.year or "" }}</td>
+    <td>{{ dub(f.shown) }}
+      {%- if f.copies | length > 1 %}
+      <details><summary>{{ f.copies | length }} copies</summary><ul class="versions">
+        {% for c in f.copies %}<li><a href="{{ open_url(c) }}">{{ dub(c) }}</a>{% if c.height %} · {{ c.height }}p{% endif %}{% if c.audio_lang and c.audio_lang != "sq" %} · audio {{ c.audio_lang }}{% endif %}{% if c.health != "ok" %} {{ ui.status("health", c.health) }}{% endif %}</li>{% endfor %}
+      </ul></details>
+      {%- endif %}</td>
+    <td>{% if f.shown.height %}{{ f.shown.height }}p{% endif %}</td>
+    <td>{% if f.health != "ok" %}{{ ui.status("health", f.health) }}{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{{ ui.pager(pages, "film", bottom=true) }}
 {% else %}
-  <div class="empty">{% if q %}Nothing matches "{{ q }}".{% else %}No films yet.{% endif %}</div>
-{% endfor %}
-</div>
+<p class="empty">{% if q %}No results for “{{ q }}”.{% elif filtered %}No films match these filters.{% else %}No films yet.{% endif %}</p>
+{% endif %}
 {% endblock %}

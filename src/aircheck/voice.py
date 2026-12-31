@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 
 from . import jobs
-from .normalize import normalize, person_key
+from .normalize import fold, normalize, person_key
 from .reference import dub_key
 
 log = logging.getLogger(__name__)
@@ -1856,15 +1856,64 @@ def summary(conn: sqlite3.Connection) -> dict[str, int]:
     }
 
 
+def _ordered(
+    conn: sqlite3.Connection, rows: str, names: tuple[str, ...], statuses: tuple[str, ...],
+    sort: str, q: str, copy_id: int | None, keep: set[str],
+) -> list[tuple[str, bool]]:  # fmt: skip
+    """The ids of a review list in its order, each with whether it's on the list by itself;
+    the others are there because `keep` names them. Equal scores go by id."""
+    fits, args = [f"x.status IN ({','.join('?' * len(statuses))})"], list(statuses)
+    if copy_id is not None:
+        fits.append("x.copy_id = ?")
+        args.append(copy_id)
+    if q.strip():
+        fits.append("(" + " OR ".join(f"instr(fold({n}), ?)" for n in names) + ")")
+        args += [fold(q.strip())] * len(names)
+    kept = [int(k) for k in keep if k.isdigit()]
+    return [
+        (str(r["id"]), bool(r["listed"]))
+        for r in conn.execute(
+            f"""SELECT x.id, coalesce({" AND ".join(fits)}, 0) AS listed FROM {rows}
+                WHERE listed OR x.id IN ({",".join("?" * len(kept))})
+                ORDER BY x.prob {"ASC" if sort == "asc" else "DESC"}, x.id""",
+            (*args, *kept),
+        )
+    ]
+
+
+def prediction_order(
+    conn: sqlite3.Connection, statuses: tuple[str, ...], *, sort: str = "desc", q: str = "",
+    copy_id: int | None = None, keep: set[str] = frozenset(),
+) -> list[tuple[str, bool]]:  # fmt: skip
+    rows = """voice_predictions x JOIN copies c ON c.id = x.copy_id
+              LEFT JOIN titles t ON t.id = c.title_id JOIN ref_people a ON a.id = x.person_id"""
+    names = ("t.title_en", "t.title_sq", "t.original_title", "a.name", "c.dub_label")
+    return _ordered(conn, rows, names, statuses, sort, q, copy_id, keep)
+
+
+def dub_check_order(
+    conn: sqlite3.Connection, statuses: tuple[str, ...], *, sort: str = "desc", q: str = "",
+    copy_id: int | None = None, keep: set[str] = frozenset(),
+) -> list[tuple[str, bool]]:  # fmt: skip
+    rows = """voice_dub_checks x JOIN copies c ON c.id = x.copy_id
+              LEFT JOIN titles t ON t.id = c.title_id"""
+    names = ("t.title_en", "t.title_sq", "t.original_title", "x.studio", "c.dub_label")
+    return _ordered(conn, rows, names, statuses, sort, q, copy_id, keep)
+
+
 def list_predictions(
     conn: sqlite3.Connection,
     *,
     statuses: tuple[str, ...] = ("suggested",),
     copy_id: int | None = None,
+    ids: list[str] | None = None,
     sort: str = "desc",
     limit: int = 150,
 ) -> list[dict]:
     where, args = [], []
+    if ids is not None:
+        where.append(f"p.id IN ({','.join('?' * len(ids))})")
+        args += [int(i) for i in ids]
     if statuses:
         where.append(f"p.status IN ({','.join('?' * len(statuses))})")
         args += list(statuses)
@@ -1920,9 +1969,17 @@ def list_predictions(
 
 
 def _dub_check_rows(
-    conn: sqlite3.Connection, status: str | None, copy_id: int | None, limit: int
+    conn: sqlite3.Connection,
+    status: str | None,
+    copy_id: int | None,
+    limit: int,
+    ids: list[str] | None = None,
+    sort: str = "desc",
 ) -> list[dict]:
     where, args = [], []
+    if ids is not None:
+        where.append(f"k.id IN ({','.join('?' * len(ids))})")
+        args += [int(i) for i in ids]
     if status and status != "all":
         where.append("k.status = ?")
         args.append(status)
@@ -1934,7 +1991,7 @@ def _dub_check_rows(
             FROM voice_dub_checks k JOIN copies c ON c.id = k.copy_id
             LEFT JOIN titles t ON t.id = c.title_id
             {"WHERE " + " AND ".join(where) if where else ""}
-            ORDER BY k.prob DESC, k.id LIMIT ?""",
+            ORDER BY k.prob {"ASC" if sort == "asc" else "DESC"}, k.id LIMIT ?""",
         (*args, limit),
     ).fetchall()
     out = []
@@ -1968,17 +2025,41 @@ def _dub_check_rows(
 
 
 def list_dub_checks(
-    conn: sqlite3.Connection, *, status: str = "suggested", limit: int = 100
+    conn: sqlite3.Connection,
+    *,
+    status: str = "suggested",
+    ids: list[str] | None = None,
+    sort: str = "desc",
+    limit: int = 100,
 ) -> list[dict]:
-    return _dub_check_rows(conn, status, None, limit)
+    return _dub_check_rows(conn, "all" if ids is not None else status, None, limit, ids, sort)
 
 
-def list_actors(conn: sqlite3.Connection, *, q: str = "", limit: int = 500) -> list[dict]:
-    """Every enrolled voice actor with their representative audio sample clip."""
-    where, args = [], []
-    if q.strip():
-        where.append("rp.name LIKE ?")
-        args.append(f"%{q.strip()}%")
+ACTOR_SORTS = {
+    "films": "va.n_films DESC, va.speech_s DESC, fold(rp.name)",
+    "name": "fold(rp.name)",
+    "speech": "va.speech_s DESC, fold(rp.name)",
+}
+
+
+def _actors_named(q: str) -> tuple[str, list[str]]:
+    return ("WHERE instr(fold(rp.name), ?)", [fold(q.strip())]) if q.strip() else ("", [])
+
+
+def count_actors(conn: sqlite3.Connection, q: str = "") -> int:
+    where, args = _actors_named(q)
+    return conn.execute(
+        f"""SELECT count(*) FROM voice_actors va
+            JOIN ref_people rp ON rp.id = va.person_id {where}""",
+        args,
+    ).fetchone()[0]
+
+
+def list_actors(
+    conn: sqlite3.Connection, *, q: str = "", sort: str = "films", limit: int = 30, offset: int = 0
+) -> list[dict]:
+    """The enrolled voice actors with their representative audio sample clip."""
+    where, args = _actors_named(q)
     rows = conn.execute(
         f"""SELECT va.person_id, rp.name, rp.photo, va.n_films, va.speech_s, va.quality,
                    va.sample_copy_id, va.sample_start_s, va.sample_end_s,
@@ -1987,10 +2068,8 @@ def list_actors(conn: sqlite3.Connection, *, q: str = "", limit: int = 500) -> l
             JOIN ref_people rp ON rp.id = va.person_id
             LEFT JOIN copies c ON c.id = va.sample_copy_id
             LEFT JOIN titles t ON t.id = c.title_id
-            {"WHERE " + " AND ".join(where) if where else ""}
-            ORDER BY va.n_films DESC, va.speech_s DESC, rp.name COLLATE NOCASE
-            LIMIT ?""",
-        (*args, limit),
+            {where} ORDER BY {ACTOR_SORTS[sort]}, va.id LIMIT ? OFFSET ?""",
+        (*args, limit, offset),
     ).fetchall()
     return [
         {

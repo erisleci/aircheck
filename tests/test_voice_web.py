@@ -136,7 +136,7 @@ def test_voice_page_empty_and_tabs(web):
         assert r.status_code == 200
         assert "Voices" in r.text
         assert "Analyze missing films" in r.text
-        assert "Re-enroll &amp; score" in r.text
+        assert "Re-enroll and score" in r.text
         # Models are missing in fresh tmp_path -> warning banner shown.
         assert "Voice models not downloaded yet" in r.text
 
@@ -150,7 +150,7 @@ def test_voice_page_renders_actors_dubs_and_nav_count(web, settings, monkeypatch
     r_default = client.get("/voice")
     assert r_default.status_code == 200
     assert "Jess Discographic" in r_default.text
-    assert "3/4 enrolled voices matched out of 6 cast" in r_default.text
+    assert "3 of 4 known voices matched, out of 6 in the cast" in r_default.text
     assert "Voice models not downloaded yet" not in r_default.text
 
     # Actor review tab shows actor, confidence, clips, and reference clip.
@@ -336,10 +336,10 @@ def test_voice_analyze_copy_and_copy_page_section(web, settings):
     page = client.get(f"/copies/{cid1}")
     assert page.status_code == 200
     assert "Voices" in page.text
-    assert "1</b> speaker cluster analyzed." in page.text
+    assert "<strong>1 speaker</strong>" in page.text
     assert "Genci Fuga" in page.text
     assert "Jess Discographic" in page.text
-    assert "Re-analyze voices" in page.text
+    assert "Analyze again" in page.text
 
     r = client.post(
         f"/voice/analyze/{cid1}",
@@ -468,7 +468,7 @@ def test_voice_actors_page_and_person_sample(web, settings):
     r = client.get("/voice/actors")
     assert r.status_code == 200
     assert "Genci Fuga" in r.text
-    assert "Play voice" in r.text
+    assert "data-clip" in r.text or "<audio" in r.text
     assert f"/voice/clip/{data['cid2']}?start=60.00&amp;end=66.00" in r.text
 
     r_miss = client.get("/voice/actors", params={"q": "nobody"})

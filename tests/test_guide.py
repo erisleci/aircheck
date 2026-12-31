@@ -484,7 +484,7 @@ def test_sources_page_keeps_backup_addresses(settings, monkeypatch):
         assert "Added" in r.text
         src = conn.execute("SELECT * FROM iptv_sources WHERE name = 'b'").fetchone()
         assert src["backup_urls"] == "http://mirror.example:8080\nhttps://two.example"
-        assert "backup addresses: http://mirror.example:8080, https://two.example" in r.text
+        assert "http://mirror.example:8080\nhttps://two.example</textarea>" in r.text
         r = client.post(
             f"/sources/{src['id']}/edit",
             data={"name": "b", "priority": "1", "enabled": "1", "backups": "ftp://no"},

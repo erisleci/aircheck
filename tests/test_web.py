@@ -34,7 +34,7 @@ def add_post(conn, ext, title_sq, title_en=None, year=1991, status="new", title_
 
 def test_pages_render_empty(web):
     client, _ = web
-    for path in ("/", "/review", "/downloads", "/missing"):
+    for path in ("/", "/catalog", "/review", "/downloads", "/missing"):
         r = client.get(path)
         assert r.status_code == 200, path
         assert "Aircheck" in r.text
@@ -49,10 +49,10 @@ def test_catalog_lists_films_and_search(web, tmp_path):
                VALUES (?, 'Jess', ?, 'site', 'ok', 1080)""",
             (tid, str(tmp_path / "b.mkv")),
         )
-    r = client.get("/")
+    r = client.get("/catalog")
     assert "Beauty and the Beast" in r.text and "Jess" in r.text and "1080p" in r.text
-    assert "Beauty" not in client.get("/?q=shrek").text.split("<main>")[1]
-    assert "Beauty and the Beast" in client.get("/?q=beauty").text
+    assert "Beauty" not in client.get("/catalog?q=shrek").text.split("<main>")[1]
+    assert "Beauty and the Beast" in client.get("/catalog?q=beauty").text
 
 
 def test_match_site_post_queues_wanted_film(web):
@@ -61,7 +61,7 @@ def test_match_site_post_queues_wanted_film(web):
     page = client.get("/review")
     assert "Bukuroshja dhe Bisha" in page.text
     found = client.get(f"/match/site/{pid}")
-    assert "This one" in found.text and "Beauty and the Beast" in found.text
+    assert "Use this film" in found.text and "Beauty and the Beast" in found.text
     r = client.post(f"/match/site/{pid}", data={"tmdb_id": 10020})
     assert r.status_code == 200 and "queued" in r.text
     row = conn.execute("SELECT status, title_id FROM site_items WHERE id = ?", (pid,)).fetchone()
@@ -110,7 +110,7 @@ def test_unsorted_copy_pick_enqueues_refile(web, tmp_path):
     job = conn.execute("SELECT type, payload FROM jobs").fetchone()
     assert job["type"] == "refile"
     assert json.loads(job["payload"]) == {"copy_id": cid, "tmdb_id": 10020}
-    assert "Being filed now" in client.get("/review").text
+    assert "Filing" in client.get("/review").text
 
 
 def test_job_actions(web):
@@ -146,10 +146,10 @@ def test_other_dub_toggle_and_copy_page(web, tmp_path):
             (tid, str(tmp_path / "s.mkv")),
         ).lastrowid
     page = client.get(f"/copies/{cid}")
-    assert page.status_code == 200 and "Shrek" in page.text and "not on disk" in page.text
+    assert page.status_code == 200 and "Shrek" in page.text and "File missing" in page.text
     client.post(f"/titles/{tid}/other-dub", data={"want": "1", "next": f"/copies/{cid}"})
     assert conn.execute("SELECT count(*) FROM want_other_dub").fetchone()[0] == 1
-    assert "Stop wanting one" in client.get(f"/copies/{cid}").text
+    assert "Stop requesting another dub" in client.get(f"/copies/{cid}").text
     client.post(f"/titles/{tid}/other-dub", data={"next": "https://evil.example/"})
     assert conn.execute("SELECT count(*) FROM want_other_dub").fetchone()[0] == 0
 
@@ -170,7 +170,7 @@ def test_tmdb_id_slug_or_link(web, ref):
     client, conn = web
     pid = add_post(conn, "9", "Bisha", None, 1991)
     page = client.get(f"/match/site/{pid}", params={"q": ref})
-    assert "Beauty and the Beast" in page.text and "This one" in page.text
+    assert "Beauty and the Beast" in page.text and "Use this film" in page.text
     client.post(f"/match/site/{pid}", data={"tmdb_id": ref})
     assert conn.execute("SELECT title_id FROM site_items").fetchone()[0] is not None
 
@@ -208,8 +208,8 @@ def test_id_field_previews_before_picking(web):
     client, conn = web
     pid = add_post(conn, "9", "Bisha")
     page = client.get(f"/match/site/{pid}")
-    form = page.text.split("Or enter a TMDB ID")[1]
-    assert 'method="get"' in form and 'name="q"' in form
+    form = page.text.split("Look up by ID")[1].split("</form>")[0]
+    assert 'method="get"' in form and 'name="q"' in form and "Look it up" in form
 
 
 def test_review_archive_row_links_its_source_page(web):
@@ -221,7 +221,7 @@ def test_review_archive_row_links_its_source_page(web):
                VALUES ('refcat', 'Monster Island', 'https://example.test/Monster_Island',
                        'movie', 1, 'Ishulli i Përbindëshave', 'Monster Island', 'review', '[]')"""
         )
-    page = client.get("/review").text.split("Archive films with no match")[1]
+    page = client.get("/review").text.split("Archive films")[-1]
     assert 'href="https://example.test/Monster_Island"' in page
     assert "refcat" in page
 
@@ -248,7 +248,7 @@ def test_missing_page_groups_by_what_you_own(web, settings):
         )
     add_post(conn, "n1", "Diçka e re", status="missing")
     page = client.get("/missing").text
-    none, rest = page.split("You have a copy, dub unknown")
+    none, rest = page.split("<h2>Unknown dub</h2>")
     assert "Diçka e re" in none and "E Bukura dhe Bisha" not in none
     assert "E Bukura dhe Bisha" in rest and "My copy is this dub" in rest
     r = client.post(f"/copies/{cid}/label", data={"label": "Jess Discographic", "next": "/missing"})
@@ -261,11 +261,11 @@ def test_jobs_page_runs_a_job_now(web):
     client, conn = web
     r = client.get("/jobs")
     assert r.status_code == 200
-    assert "TV guide" in r.text and "Nothing queued." in r.text
+    assert "TV guide" in r.text and "Nothing queued" in r.text
 
     # A queued repeat is brought forward, not doubled.
     jid = jobs.enqueue(conn, "epg", {"repeat": True}, delay_s=6 * 3600)
-    assert "(in 6 h 00 min)" in client.get("/jobs").text
+    assert "in 6 h 00 min" in client.get("/jobs").text
     r = client.post("/jobs/run", data={"type": "epg"})
     assert r.status_code == 200 and "TV guide is starting" in r.text
     q = "SELECT id, run_after - unixepoch() FROM jobs WHERE type = 'epg'"
@@ -284,7 +284,7 @@ def test_jobs_page_runs_a_job_now(web):
     r = client.post("/jobs/run", data={"type": "epg"})
     assert "TV guide is running right now" in r.text
     assert conn.execute("SELECT count(*) FROM jobs WHERE type = 'epg'").fetchone()[0] == 1
-    assert "Running…" in client.get("/jobs").text
+    assert "<button disabled>Running</button>" in client.get("/jobs").text
     assert client.post("/jobs/run", data={"type": "fetch"}).status_code == 404
 
 
@@ -304,7 +304,7 @@ def test_delete_copy_moves_file_to_trash(web, settings):
         ).lastrowid
     jid = jobs.enqueue(conn, "trim", {"copy_id": cid})
 
-    assert "Delete this copy" in client.get(f"/copies/{cid}").text
+    assert "Move to trash" in client.get(f"/copies/{cid}").text
     r = client.post(f"/copies/{cid}/delete", follow_redirects=False)
     assert r.status_code == 303 and "Deleted" in unquote_plus(r.headers["location"])
 

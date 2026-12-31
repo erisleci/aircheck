@@ -1,32 +1,45 @@
 {% extends "base.html" %}
 {% block title %}{{ p.name }}{% endblock %}
 {% block body %}
-<div style="display:flex;gap:20px;align-items:center;margin-bottom:10px">
-  {% if p.photo %}<img src="/archive/file/{{ p.photo|urlencode }}" alt="" style="width:96px;height:96px;border-radius:50%;object-fit:cover">{% endif %}
-  <div><h1>{{ p.name }}</h1>{% if p.born %}<p class="sub">Born {{ p.born }}</p>{% endif %}</div>
+<div class="person">
+  {{ ui.portrait(p.photo) }}
+  <div class="grow">{{ ui.heading(p.name, origin_name, origin) }}{% if p.born and "unknown" not in p.born | lower %}<p class="muted">Born {{ p.born }}</p>{% endif %}</div>
 </div>
-{% if voice_sample and voice_sample.sample_copy_id and voice_sample.sample_clip %}
-<div class="card" style="padding:12px 14px;margin-bottom:14px;display:flex;gap:14px;align-items:center;flex-wrap:wrap">
-  <div class="grow">
-    <div class="title">Voice sample</div>
-    <div class="small muted">
-      From <a href="/copies/{{ voice_sample.sample_copy_id }}">{{ voice_sample.sample_title or ('Copy #' ~ voice_sample.sample_copy_id) }}</a>
-      ({{ voice_sample.sample_clip[0] | mmss }}) · {{ voice_sample.n_films }} film{{ 's' if voice_sample.n_films != 1 }} enrolled
-    </div>
+<section class="section">
+  {{ ui.section_head("Voice sample") }}
+  {% if sample and sample.sample_copy_id and sample.sample_clip %}{% set film = sample.sample_title or "Copy " ~ sample.sample_copy_id %}
+  <div class="item">
+    <div class="grow"><strong>{{ film }}</strong><small>At {{ sample.sample_clip[0] | mmss }}</small>
+      <details><summary>Sample details</summary><small>{{ sample.n_films }} film{{ "s" if sample.n_films != 1 }} enrolled · <a href="/copies/{{ sample.sample_copy_id }}?back_to={{ home | urlencode }}">Open copy</a></small></details></div>
+    <audio controls preload="none" aria-label="Voice of {{ p.name }}" src="/voice/clip/{{ sample.sample_copy_id }}?start={{ '%.2f' % sample.sample_clip[0] }}&amp;end={{ '%.2f' % sample.sample_clip[1] }}"></audio>
   </div>
-  <audio controls preload="none" src="/voice/clip/{{ voice_sample.sample_copy_id }}?start={{ '%.2f' % voice_sample.sample_clip[0] }}&amp;end={{ '%.2f' % voice_sample.sample_clip[1] }}" style="height:34px"></audio>
-</div>
-{% endif %}
-<div class="card">
-<table class="hist">
-  <tr><th>Title</th><th>Role</th><th class="wide">Dub</th></tr>
-  {% for x in roles %}
-  <tr>
-    <td><a href="/archive/{{ x.ref_id }}">{{ x.title_sq or x.title_en }}</a> <span class="muted">({{ x.year }}){% if x.title_kind == 'series' %} · series{% endif %}</span></td>
-    <td>{{ x.role or ('crew' if x.kind == 'crew' else '') }}</td>
-    <td class="wide">{{ x.studio or '' }}{% if x.studio_source == 'cast' %}?{% endif %}</td>
-  </tr>
-  {% endfor %}
-</table>
-</div>
+  {% else %}<p class="empty">No sample available.</p>{% endif %}
+</section>
+<section class="section">
+  {{ ui.section_head("Roles") }}
+  {% if total %}
+  {% call ui.filter_bar("/archive/person/" ~ p.id, q, "Search titles, roles and studios", home if q or kind != "all") %}
+    {% if back_to %}{{ ui.back_to(back_to) }}{% endif %}
+    {{ ui.select("kind", "Credit", kinds.items(), kind) }}
+    {{ ui.select("sort", "Sort by", sorts.items(), sort) }}
+  {% endcall %}
+  {% endif %}
+  {% if roles %}
+  {{ ui.pager(pages, "credit") }}
+  <table class="table roles">
+    <thead><tr><th scope="col">Title</th><th scope="col">Year</th><th scope="col">Role</th><th scope="col">Dub studio</th></tr></thead>
+    <tbody>
+    {% for x in roles %}
+    <tr>
+      <td><a class="name" href="/archive/{{ x.ref_id }}?back_to={{ home | urlencode }}"{% if x.title_sq %} lang="sq"{% endif %}>{{ x.title_sq or x.title_en }}</a>{% if x.title_kind == "series" %}<small>Series</small>{% endif %}</td>
+      <td>{{ x.year or "" }}</td>
+      <td>{{ x.role or ("Crew" if x.kind == "crew" else "") }}</td>
+      <td>{{ x.studio or "" }}{% if x.studio_source == "cast" %}<small>From the voices</small>{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {{ ui.pager(pages, "credit", bottom=true) }}
+  {% else %}<p class="empty">{% if q %}No results for “{{ q }}”.{% elif total %}No credits match these filters.{% else %}No credits listed.{% endif %}</p>{% endif %}
+</section>
 {% endblock %}

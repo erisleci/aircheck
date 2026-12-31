@@ -69,7 +69,7 @@ def test_publish_page_renders_empty_and_nav(pub_web):
     assert "Publish" in r.text
     assert "750 GB" in r.text
     assert "$0.0185/GB" in r.text
-    assert "Export catalog.json" in r.text
+    assert "Export catalog" in r.text
 
 
 def test_publish_page_lists_filters_search_and_progress(pub_web, tmp_path):
@@ -109,7 +109,7 @@ def test_publish_page_lists_filters_search_and_progress(pub_web, tmp_path):
     assert "Bota e Lodrave" in page
     assert "v/112233445566.mp4" in page
     assert f"{settings.publish_site_url}/movie/rebelja-2012/" in page
-    assert "uploading 45%" in page
+    assert "Uploading 45%" in page
     assert "2.00" in page  # 2.00 GB used
 
     # Filter: published only
@@ -289,13 +289,12 @@ def test_publish_dashboard_shows_both_stages_and_clears_queued_uploads(pub_web, 
     jobs.enqueue(conn, "publish", {"copy_id": cid4, "strategy": "c", "now": True})
 
     page = client.get("/publish").text
-    assert "Uploading now:" in page
+    assert 'aria-label="Uploading" max="100" value="45"' in page
     assert "Filmi Upload" in page
-    assert "uploading 45%" in page
-    assert "Encoding now:" in page
+    assert "Uploading 45%" in page
+    assert 'aria-label="Encoding" max="100" value="62"' in page
     assert "Filmi Encode" in page
-    assert "encoding 62%" in page
-    assert "2 running" in page
+    assert "Encoding 62%" in page
     assert "2 queued" in page
     assert "ready to upload" in page
 

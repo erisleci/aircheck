@@ -8,6 +8,7 @@ from importlib import resources
 from pathlib import Path
 
 from .config import IptvSource
+from .normalize import fold
 
 _MIGRATION_NAME = re.compile(r"^(\d+)_.+\.sql$")
 
@@ -19,6 +20,7 @@ def connect(path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
+    conn.create_function("fold", 1, fold, deterministic=True)  # title searches
     return conn
 
 

@@ -28,6 +28,11 @@ def strip_diacritics(text: str) -> str:
     return "".join(c for c in decomposed if not unicodedata.combining(c))
 
 
+def fold(text: str | None) -> str:
+    """For searching and sorting: no case and no accents, so "cufo" finds "Çufo"."""
+    return strip_diacritics(text or "").casefold()
+
+
 def normalize(title: str | None) -> str:
     """Lowercase, no diacritics, no punctuation, no year, no site noise.
 

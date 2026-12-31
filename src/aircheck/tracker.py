@@ -89,7 +89,6 @@ class Tracker:
     now: list[dict] = field(default_factory=list)
     next_up: list[dict] = field(default_factory=list)
     tonight: dict = field(default_factory=dict)
-    history: list[dict] = field(default_factory=list)
     estimate: Estimate | None = None
 
 
@@ -112,6 +111,47 @@ FETCH_JOIN = """
 """
 FETCH_COLS = """j.*, s.title_sq, s.title_en, coalesce(t.year, s.year) AS year, s.url,
     s.external_id, s.site, s.dub_label, s.status AS item_status, t.poster_url"""
+
+
+def _result(j) -> str:
+    """How a finished download ended."""
+    result = "failed" if j["status"] == "failed" else _p(j).get("result") or j["item_status"]
+    # One that finished before progress was recorded still has its post's old state.
+    return result if result in ("failed", "missing", "skipped") else "downloaded"
+
+
+def history(conn: sqlite3.Connection) -> list[dict]:
+    """Every download that ended, the newest first. One whose file is in the library now
+    counts as filed."""
+    copies = dict(
+        conn.execute(
+            "SELECT source_ref, id FROM copies WHERE source_ref IS NOT NULL ORDER BY id DESC"
+        ).fetchall()
+    )
+    out = []
+    for j in conn.execute(
+        f"""SELECT {FETCH_COLS} {FETCH_JOIN}
+            WHERE j.type = 'fetch' AND j.status IN ('done', 'failed')
+            ORDER BY j.updated_at DESC, j.id DESC"""
+    ):
+        p, result = _p(j), _result(j)
+        copy_id = copies.get(f"{j['site']}:{j['external_id']}")
+        out.append(
+            {
+                "name": _name(j),
+                "names": (j["title_sq"], j["title_en"]),
+                "dub": j["dub_label"],
+                "result": "filed" if result == "downloaded" and copy_id else result,
+                "bytes": p.get("bytes"),
+                "seconds": p.get("seconds"),
+                "rate": p.get("rate"),
+                "at": j["updated_at"],
+                "url": j["url"],
+                "copy_id": copy_id,
+                "error": j["last_error"] if j["status"] == "failed" else None,
+            }
+        )
+    return out
 
 
 def build(conn: sqlite3.Connection, settings: Settings, now: float | None = None) -> Tracker:
@@ -179,12 +219,9 @@ def build(conn: sqlite3.Connection, settings: Settings, now: float | None = None
         )
     ]
 
-    # ---- history and tonight ---------------------------------------------
+    # ---- tonight -----------------------------------------------------------
     finished = conn.execute(
-        f"""SELECT {FETCH_COLS},
-                (SELECT c.id FROM copies c
-                 WHERE c.source_ref = s.site || ':' || s.external_id) AS copy_id
-            {FETCH_JOIN}
+        f"""SELECT {FETCH_COLS} {FETCH_JOIN}
             WHERE j.type = 'fetch' AND j.status IN ('done', 'failed')
             ORDER BY j.updated_at DESC, j.id DESC LIMIT 300"""
     ).fetchall()
@@ -195,28 +232,8 @@ def build(conn: sqlite3.Connection, settings: Settings, now: float | None = None
     bytes_tonight, secs_tonight = 0, 0.0
     for j in finished:
         p = _p(j)
-        result = "failed" if j["status"] == "failed" else p.get("result") or j["item_status"]
-        if result == "queued":  # finished before progress was recorded
-            result = "downloaded"
-        if len(tr.history) < 40:
-            tr.history.append(
-                {
-                    "name": _name(j),
-                    "dub": j["dub_label"],
-                    "result": result,
-                    "bytes": p.get("bytes"),
-                    "seconds": p.get("seconds"),
-                    "rate": p.get("rate"),
-                    "at": j["updated_at"],
-                    "url": j["url"],
-                    "copy_id": j["copy_id"],
-                    "error": (j["last_error"] or "").splitlines()[0][:200]
-                    if j["status"] == "failed"
-                    else None,
-                }
-            )
         if since <= j["updated_at"] <= until:
-            counts[result if result in counts else "downloaded"] += 1
+            counts[_result(j)] += 1
             if p.get("bytes") and p.get("seconds"):
                 bytes_tonight += p["bytes"]
                 secs_tonight += p["seconds"]

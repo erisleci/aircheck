@@ -136,8 +136,8 @@ def test_trim_pages(settings):
         src = make_mkv(settings.media_root / "unsorted" / "Lerri Djali (2002).mkv")
         cid = add_copy(conn, src)
         page = client.get("/trim").text
-        assert "Lerri Djali (2002)" in page and f'href="/trim/{cid}"' in page
-        assert '<span class="badge hot">1</span>' in page
+        assert "Lerri Djali (2002)" in page and f'href="/trim/{cid}?back_to=' in page
+        assert '<span class="count">1<span class="aloud"> to trim</span></span>' in page
         page = client.get(f"/trim/{cid}").text
         assert 'value="0:00:30"' in page and 'value="0:03:20"' in page
         assert f"/copies/{cid}/frame?t=30.0" in page
@@ -148,10 +148,10 @@ def test_trim_pages(settings):
         assert "h:mm:ss" in r.text
         r = client.post(f"/trim/{cid}", data={"start": "0:30", "end": "3:20"})
         assert "Trim queued: keep 0:00:30 to 0:03:20" in r.text
-        assert "trim queued: 0:00:30 to 0:03:20" in r.text
+        assert "0:00:30 to 0:03:20</small>" in r.text
 
         r = client.post(f"/trim/{cid}/skip")
-        assert "Nothing to trim" in r.text
+        assert "No recordings need trimming" in r.text
         assert not jobs.pending(conn, "trim", "copy_id", cid)
         conn.close()
 
@@ -171,9 +171,11 @@ def test_an_automatic_trim_can_be_undone(settings):
         trim.queue(conn, cid, 30, 200, auto=True)
         (j,) = trim.pending(conn).values()
         job_handlers(settings)(conn)["trim"](__import__("json").loads(j["payload"]))
+        with conn:
+            conn.execute("UPDATE jobs SET status = 'done' WHERE id = ?", (j["id"],))
         # An automatic trim doesn't teach.
         assert conn.execute("SELECT count(*) FROM trim_edges").fetchone()[0] == 0
-        page = client.get("/trim").text
+        page = client.get("/trim?tab=automatic").text
         assert "Trimmed automatically" in page and f'action="/trim/{cid}/undo"' in page
 
         r = client.post(f"/trim/{cid}/undo")

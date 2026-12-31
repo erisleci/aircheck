@@ -61,16 +61,6 @@ def confirm(conn: sqlite3.Connection, ref_id: int, title_id: int) -> None:
 
 # ---- how a film stands with us --------------------------------------------------
 
-STATES = {
-    "have": "In the library",
-    "queued": "Queued",
-    "missing": "Listed, no media file yet",
-    "available": "Available",
-    "none": "No source yet",
-    "unmatched": "Not matched",
-}
-
-
 def dub_key(label: str | None) -> str | None:
     if not label or label.strip().lower() == "unknown":
         return None
