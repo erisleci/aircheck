@@ -23,10 +23,10 @@ from .config import Settings
 
 log = logging.getLogger(__name__)
 
-MAX_API_CALLS = 8
-MAX_TOOL_EXECUTIONS = 12
-MAX_FRAME_INSPECTIONS = 4
-MAX_DIALOGUE_INSPECTIONS = 2
+MAX_API_CALLS = 16
+MAX_TOOL_EXECUTIONS = 24
+MAX_FRAME_INSPECTIONS = 6
+MAX_DIALOGUE_INSPECTIONS = 3
 MAX_AUTO_RENDERS = 1
 MAX_HISTORY_MESSAGES = 24
 
@@ -44,14 +44,16 @@ Workflow & rules:
    `search_movies(query=null, sort="popular", limit=10)` and report the popularity signal
    transparently (ratings snapshot, TMDB popular list, or unavailable).
 3. Before creating or finalizing a clip for a scene, verify exact timestamps in the local file:
-   - Call `movie_details(copy_id)` to check exact duration and audio streams.
-   - Use `inspect_scene(mode="frames")` to visually confirm the scene and timestamps.
+   - Call `movie_details(copy_id)` to check exact duration and audio streams (skip checking
+     unrelated existing drafts unless the user asks about them).
+   - Use `inspect_scene(mode="frames")` in 2-3 focused coarse-to-fine passes (wide window ->
+     tight window) to visually confirm the scene and timestamps.
    - Optionally use `inspect_scene(mode="dialogue")` (<=120s) for Albanian lines or
      `inspect_scene(mode="boundaries")` to snap cuts cleanly to silence or scene changes.
 4. Keep clips punchy (typically 15-45 seconds; hard limits 1s-120s), default to 9:16
    vertical with `blur` framing unless the user asks otherwise.
-5. Only pass `render=true` on `save_clip` once scene boundaries are verified. When the user
-   wants social captions, call `write_social_copy` with natural Albanian (`social_sq`),
+5. Once the scene is visually confirmed, call `save_clip(render=true)` promptly (do not keep
+   over-searching) and then `write_social_copy` with natural Albanian (`social_sq`),
    English (`social_en`), and hashtags (only include a watch link if `published_url` was
    returned by a tool).
 6. Never fabricate facts outside tool outputs. Be concise, practical, and friendly."""
@@ -306,6 +308,7 @@ def build_responses_request(
     provider: str,
     model: str,
     input_items: list[dict[str, Any]],
+    allow_tools: bool = True,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Build Responses API JSON body and extra headers for OAuth or API-key mode."""
     if provider == "oauth":
@@ -315,15 +318,16 @@ def build_responses_request(
             "stream": True,
             "instructions": SYSTEM_PROMPT,
             "input": input_items,
-            "tools": [
+        }
+        if allow_tools:
+            body["tools"] = [
                 {
                     "type": "namespace",
                     "name": "clips",
                     "description": "Search and edit the local movie library.",
                     "tools": FUNCTIONS,
                 }
-            ],
-        }
+            ]
         if _is_reasoning_model(model):
             body["reasoning"] = {"effort": "low"}
         headers = {"Accept": "text/event-stream"}
@@ -335,8 +339,9 @@ def build_responses_request(
         "stream": False,
         "instructions": SYSTEM_PROMPT,
         "input": input_items,
-        "tools": FUNCTIONS,
     }
+    if allow_tools:
+        body["tools"] = FUNCTIONS
     if _is_reasoning_model(model):
         body["reasoning"] = {"effort": "low"}
     headers = {"Accept": "application/json"}
@@ -597,6 +602,7 @@ def call_responses_api(
     provider: str,
     model: str,
     input_items: list[dict[str, Any]],
+    allow_tools: bool = True,
     on_text_delta: Callable[[str], None] | None = None,
     client: httpx.Client | None = None,
     timeout: float = 90.0,
@@ -617,7 +623,7 @@ def call_responses_api(
             token = settings.openai_api_key.get_secret_value()
 
         body, extra_headers = build_responses_request(
-            provider=provider, model=model, input_items=input_items
+            provider=provider, model=model, input_items=input_items, allow_tools=allow_tools
         )
         headers = {
             "Authorization": f"Bearer {token}",
@@ -1259,6 +1265,8 @@ def _stream_oauth_step(
     settings: Settings,
     model: str,
     input_items: list[dict[str, Any]],
+    *,
+    allow_tools: bool = True,
 ):
     """Stream one OAuth Responses API call, yielding `("text", {"delta": ...})` live
     and returning the final `ModelTurnResult` via generator return."""
@@ -1268,7 +1276,7 @@ def _stream_oauth_step(
     except Exception as exc:  # noqa: BLE001
         raise ChatAuthError(f"ChatGPT authentication failed: {exc}") from exc
     body, extra_headers = build_responses_request(
-        provider="oauth", model=model, input_items=input_items
+        provider="oauth", model=model, input_items=input_items, allow_tools=allow_tools
     )
     headers = {
         "Authorization": f"Bearer {token}",
@@ -1530,9 +1538,50 @@ def run_chat_turn(
                     }
                 )
         else:
-            note = "\n\n(Reached maximum assistant reasoning steps for this turn.)"
-            final_texts.append(note)
-            yield ("text", {"delta": note})
+            # Make one final tool-free wrap-up call so the user gets a useful summary
+            # of everything inspected/created instead of an abrupt cutoff.
+            wrap_input = [
+                *input_items,
+                {
+                    "role": "user",
+                    "content": (
+                        "[System note: Tool step limit reached for this turn. "
+                        "Briefly summarize the exact scenes/timestamps or clips found so far "
+                        "and tell the user what to reply next to continue.]"
+                    ),
+                },
+            ]
+            try:
+                if provider == "oauth":
+                    stream_gen = _stream_oauth_step(
+                        client, settings, model, wrap_input, allow_tools=False
+                    )
+                    wrap_res = None
+                    try:
+                        while True:
+                            ev = next(stream_gen)
+                            yield ev
+                    except StopIteration as stop:
+                        wrap_res = stop.value
+                else:
+                    wrap_chunks: list[str] = []
+                    wrap_res = call_responses_api(
+                        settings,
+                        provider=provider,
+                        model=model,
+                        input_items=wrap_input,
+                        allow_tools=False,
+                        on_text_delta=wrap_chunks.append,
+                        client=client,
+                    )
+                    for chunk in wrap_chunks:
+                        yield ("text", {"delta": chunk})
+                if wrap_res is not None and wrap_res.text:
+                    final_texts.append(wrap_res.text)
+            except Exception:  # noqa: BLE001
+                note = "\n\n(Reached maximum assistant reasoning steps for this turn.)"
+                final_texts.append(note)
+                yield ("text", {"delta": note})
 
         combined = "\n\n".join(t.strip() for t in final_texts if t.strip()).strip()
         if combined:

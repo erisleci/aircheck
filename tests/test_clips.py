@@ -693,3 +693,41 @@ def test_whisper_grouping_and_transcribe_chaining(settings, monkeypatch):
         assert json.loads(rjob["payload"])["revision"] == 2
     finally:
         conn.close()
+
+
+def test_transcribe_window_passes_float32_array_not_path(settings, tmp_path, monkeypatch):
+    """Regression test: avoid faster-whisper's PyAV decode_audio (`metadata_errors`)."""
+    import numpy as np
+
+    storage.ensure_layout(settings)
+    src = settings.media_root / "movies" / "audio_sample.mkv"
+    _make_synthetic_movie(src, duration_s=4.0)
+
+    captured: dict[str, object] = {}
+
+    class _FakeWord:
+        def __init__(self, start: float, end: float, word: str):
+            self.start = start
+            self.end = end
+            self.word = word
+
+    class _FakeSeg:
+        def __init__(self, words):
+            self.words = words
+
+    class _FakeWhisper:
+        def transcribe(self, audio, **kwargs):
+            captured["audio"] = audio
+            captured["kwargs"] = kwargs
+            return iter([_FakeSeg([_FakeWord(0.1, 0.8, "Përshëndetje")])]), object()
+
+    monkeypatch.setattr(clips, "_get_whisper_model", lambda _settings: _FakeWhisper())
+    cues = clips.transcribe_window(
+        settings, src, 0, 2_500, audio_pos=0, work_dir=tmp_path / "whisper-work"
+    )
+    assert isinstance(captured["audio"], np.ndarray)
+    assert captured["audio"].dtype == np.float32
+    assert captured["audio"].ndim == 1
+    assert len(captured["audio"]) > 16_000
+    assert len(cues) == 1
+    assert cues[0].text == "Përshëndetje"

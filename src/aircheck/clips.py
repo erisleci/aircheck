@@ -82,6 +82,7 @@ _TMDB_POPULAR_CACHE: dict[int, tuple[float, dict[int, tuple[int, float]]]] = {}
 _TMDB_POPULAR_LOCK = threading.Lock()
 _WHISPER_MODELS: dict[tuple[str, str], Any] = {}
 _WHISPER_LOCK = threading.Lock()
+_WHISPER_RUN_LOCK = threading.Lock()
 
 
 class ClipError(RuntimeError):
@@ -1269,6 +1270,23 @@ def group_whisper_words(
     return cues
 
 
+def _read_wav_float32(wav_path: Path):
+    """Read a 16-bit PCM mono WAV file directly into float32 samples in [-1, 1].
+
+    Avoids faster-whisper's internal PyAV `av.open(..., metadata_errors=...)` helper,
+    which breaks on PyAV >= 19 where `metadata_errors` was removed.
+    """
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as wf:
+        pcm = wf.readframes(wf.getnframes())
+    if not pcm:
+        return np.zeros(0, dtype=np.float32)
+    return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def transcribe_window(
     settings: Settings,
     source_path: Path,
@@ -1313,15 +1331,19 @@ def transcribe_window(
     _run_ffmpeg_interruptible(cmd, cwd=work_dir, check_quiet=check_quiet, timeout_s=120)
     if check_quiet is not None:
         check_quiet()
+    audio = _read_wav_float32(wav_path)
+    if len(audio) == 0:
+        return []
     model = _get_whisper_model(settings)
-    seg_iter, _info = model.transcribe(
-        str(wav_path),
-        language=language,
-        vad_filter=True,
-        condition_on_previous_text=False,
-        word_timestamps=True,
-    )
-    segments = list(seg_iter)
+    with _WHISPER_RUN_LOCK:
+        seg_iter, _info = model.transcribe(
+            audio,
+            language=language,
+            vad_filter=True,
+            condition_on_previous_text=False,
+            word_timestamps=True,
+        )
+        segments = list(seg_iter)
     return group_whisper_words(segments, dur_ms)
 
 
