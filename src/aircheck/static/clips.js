@@ -55,6 +55,71 @@ for (const btn of mobileTabs) {
   });
 }
 
+// ---- Inline lightbox player for saved & chat clip cards ---------------------
+
+const playerDialog = document.getElementById('clips-player-dialog');
+const playerVideo = document.getElementById('clips-player-video');
+const playerTitle = document.getElementById('clips-player-title');
+const playerEdit = document.getElementById('clips-player-edit');
+const playerDownload = document.getElementById('clips-player-download');
+const playerClose = document.getElementById('clips-player-close');
+
+function openClipPlayer({ videoUrl, coverUrl, name, downloadUrl, editUrl }) {
+  if (!playerDialog || !playerVideo || !videoUrl) return false;
+  if (playerTitle) playerTitle.textContent = name || 'Clip preview';
+  if (playerEdit) {
+    playerEdit.href = editUrl || '/clips';
+    playerEdit.hidden = !editUrl;
+  }
+  if (playerDownload) {
+    playerDownload.href = downloadUrl || videoUrl;
+    playerDownload.hidden = !downloadUrl;
+  }
+  playerVideo.poster = coverUrl || '';
+  playerVideo.src = videoUrl;
+  playerDialog.showModal();
+  playerVideo.play().catch(() => {});
+  return true;
+}
+
+function closeClipPlayer() {
+  if (!playerDialog) return;
+  if (playerVideo) {
+    playerVideo.pause();
+    playerVideo.removeAttribute('src');
+    playerVideo.load();
+  }
+  if (playerDialog.open) playerDialog.close();
+}
+
+playerClose?.addEventListener('click', closeClipPlayer);
+playerDialog?.addEventListener('close', () => {
+  if (playerVideo) {
+    playerVideo.pause();
+    playerVideo.removeAttribute('src');
+    playerVideo.load();
+  }
+});
+playerDialog?.addEventListener('click', (e) => {
+  if (e.target === playerDialog) closeClipPlayer();
+});
+
+document.addEventListener('click', (e) => {
+  const trigger = e.target.closest('[data-watch-clip]');
+  if (!trigger || !playerDialog || typeof playerDialog.showModal !== 'function') return;
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+  const videoUrl = trigger.dataset.videoUrl || trigger.getAttribute('href');
+  if (!videoUrl) return;
+  e.preventDefault();
+  openClipPlayer({
+    videoUrl,
+    coverUrl: trigger.dataset.coverUrl || '',
+    name: trigger.dataset.clipName || 'Clip preview',
+    downloadUrl: trigger.dataset.downloadUrl || '',
+    editUrl: trigger.dataset.editUrl || '',
+  });
+});
+
 // ---- Preview mode switch (Approximate vs Rendered MP4) ----------------------
 
 for (const btn of document.querySelectorAll('[data-preview-mode]')) {
@@ -448,7 +513,18 @@ function appendInlineClipCard(clip) {
     `${clip.source_title || ''} · ${clip.aspect} · ${Math.round((clip.duration_ms || 0) / 1000)}s · ${clip.status}`
   );
   const actions = el('div', 'actions');
-  const open = el('a', 'button primary', 'Open in editor');
+  if (clip.video_url) {
+    const watch = el('a', 'button primary', 'Watch');
+    watch.href = clip.video_url;
+    watch.dataset.watchClip = String(clip.id);
+    watch.dataset.videoUrl = clip.video_url;
+    watch.dataset.coverUrl = clip.cover_url || '';
+    watch.dataset.clipName = clip.name || `Clip #${clip.id}`;
+    watch.dataset.downloadUrl = clip.download_url || '';
+    watch.dataset.editUrl = `/clips?clip=${clip.id}&session=${assistant?.dataset.sessionId || ''}`;
+    actions.append(watch);
+  }
+  const open = el('a', clip.video_url ? 'button' : 'button primary', 'Open in editor');
   open.href = `/clips?clip=${clip.id}&session=${assistant?.dataset.sessionId || ''}`;
   actions.append(open);
   if (clip.download_url) {

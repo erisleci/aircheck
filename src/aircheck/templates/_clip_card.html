@@ -2,6 +2,17 @@
 {% import "_ui.html" as ui %}
 {% macro clip_card(c, active_id=none, telegram_ready=false) %}
 <article class="clips-card{{ ' is-active' if active_id == c.id }}" data-clip-card="{{ c.id }}" data-clip-status="{{ c.status }}">
+  {% if c.video_url %}
+  <a class="clips-card-thumb" href="{{ c.video_url }}" data-watch-clip="{{ c.id }}" data-video-url="{{ c.video_url }}" data-cover-url="{{ c.cover_url or '' }}" data-clip-name="{{ c.name }}" data-download-url="{{ c.download_url or '' }}" data-edit-url="/clips?clip={{ c.id }}" aria-label="Watch {{ c.name }}">
+    {% if c.cover_url %}
+    <img src="{{ c.cover_url }}" alt="" loading="lazy">
+    {% else %}
+    <span class="clips-card-placeholder">{{ ui.icon("clips") }}<span>{{ c.aspect }}</span></span>
+    {% endif %}
+    <span class="clips-play-pill" aria-hidden="true">{{ ui.icon("play") }}</span>
+    <span class="clips-badge">{{ c.aspect }} · {{ (c.duration_ms / 1000) | round(1) }}s</span>
+  </a>
+  {% else %}
   <a class="clips-card-thumb" href="/clips?clip={{ c.id }}" aria-label="Open {{ c.name }} in editor">
     {% if c.cover_url %}
     <img src="{{ c.cover_url }}" alt="" loading="lazy">
@@ -10,6 +21,7 @@
     {% endif %}
     <span class="clips-badge">{{ c.aspect }} · {{ (c.duration_ms / 1000) | round(1) }}s</span>
   </a>
+  {% endif %}
   <div class="clips-card-body">
     <div class="clips-card-head">
       <a class="clips-card-title" href="/clips?clip={{ c.id }}">{{ c.name }}</a>
@@ -23,9 +35,12 @@
     <small class="bad">{{ c.error }}</small>
     {% endif %}
     <div class="actions clips-card-actions">
+      {% if c.video_url %}
+      <a class="button primary" href="{{ c.video_url }}" data-watch-clip="{{ c.id }}" data-video-url="{{ c.video_url }}" data-cover-url="{{ c.cover_url or '' }}" data-clip-name="{{ c.name }}" data-download-url="{{ c.download_url or '' }}" data-edit-url="/clips?clip={{ c.id }}">Watch</a>
+      {% endif %}
       <a class="button" href="/clips?clip={{ c.id }}">Edit</a>
       {% if c.download_url %}
-      <a class="button primary" href="{{ c.download_url }}">Download MP4</a>
+      <a class="button" href="{{ c.download_url }}">Download MP4</a>
       {% endif %}
       {% if c.download_url and telegram_ready %}
       <form method="post" action="/clips/{{ c.id }}/telegram" class="clips-inline-form">

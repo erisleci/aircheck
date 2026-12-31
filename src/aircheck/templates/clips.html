@@ -157,5 +157,17 @@
   {% endif %}
 </section>
 
+<dialog id="clips-player-dialog" class="clips-player-dialog" aria-labelledby="clips-player-title">
+  <div class="clips-player-head">
+    <strong id="clips-player-title">Clip preview</strong>
+    <button type="button" class="plain" id="clips-player-close" aria-label="Close player">Close</button>
+  </div>
+  <video id="clips-player-video" playsinline controls preload="metadata"></video>
+  <div class="actions clips-player-actions">
+    <a class="button" id="clips-player-edit" href="/clips">Open in editor</a>
+    <a class="button primary" id="clips-player-download" href="#">Download MP4</a>
+  </div>
+</dialog>
+
 <script type="module" src="{{ static_url('clips.js') }}"></script>
 {% endblock %}

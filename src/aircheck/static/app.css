@@ -508,6 +508,16 @@ a.item > .i:last-child { color: var(--accent); }
 .more + .pager, .toolbar + .more { margin-top: 8px; }
 .group-head { margin-top: 24px; }
 .group-head .lead { margin-bottom: 0; }
+.pick { display: inline-flex; align-items: center; gap: 10px; font-size: 14px; flex: none; min-height: var(--target); }
+.film .pick { min-width: 30px; }
+.bulk { margin: 12px 0; }
+@media (max-width: 760px) {
+  .film { flex-wrap: wrap; }
+  .film > .grow { flex: 1 1 60%; }
+  .film.item.tall > .actions { padding-left: 42px; }
+  .item.tall:not(:has(.media)) > .actions { padding-left: 0; }
+  .group-head .spread { flex-wrap: wrap; }
+}
 
 /* ---- downloads and jobs ---- */
 .live-now > * + * { margin-top: 12px; }
@@ -574,6 +584,9 @@ a.item > .i:last-child { color: var(--accent); }
 .provider .states { flex: none; }
 .add > * + * { margin-top: 12px; }
 .apart { border-top: 1px solid var(--line); padding-top: 16px; }
+/* A type that logs in asks for the login, the others for a link. */
+.add:has(option[data-login]:checked) .playlist { display: none; }
+.add:has(option:not([data-login]):checked) .login { display: none; }
 .channel-name { width: 200px; flex: none; }
 @media (max-width: 760px) {
   .provider > .item { flex-wrap: wrap; }
@@ -707,6 +720,14 @@ a.item > .i:last-child { color: var(--accent); }
   position: relative; display: block; aspect-ratio: 16 / 10; background: #141318; overflow: hidden;
 }
 .clips-card-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.clips-play-pill {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 44px; height: 44px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: rgba(13, 18, 23, 0.78); border: 1px solid rgba(255, 255, 255, 0.35); color: #fff;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+.clips-card-thumb:hover .clips-play-pill { transform: translate(-50%, -50%) scale(1.06); background: rgba(13, 18, 23, 0.92); }
 .clips-card-placeholder {
   width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center;
   justify-content: center; gap: 6px; color: var(--muted);
@@ -717,8 +738,23 @@ a.item > .i:last-child { color: var(--accent); }
 }
 .clips-card-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
 .clips-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-.clips-card-title { font-weight: 600; color: var(--ink); }
+.clips-card-title { font-weight: 600; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
+.clips-card-head .status { flex-shrink: 0; white-space: nowrap; }
 .clips-card-actions { margin-top: auto; flex-wrap: wrap; }
+
+.clips-player-dialog {
+  width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 32px);
+  padding: 16px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel); color: var(--ink);
+}
+.clips-player-dialog::backdrop { background: rgba(5, 8, 12, 0.78); }
+.clips-player-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px;
+}
+.clips-player-dialog video {
+  width: 100%; max-height: 70vh; border-radius: 8px; background: #000; display: block;
+}
+.clips-player-actions { margin-top: 12px; justify-content: flex-end; }
 
 @media (max-width: 1120px) {
   .clips-stage-grid { grid-template-columns: 1fr; }

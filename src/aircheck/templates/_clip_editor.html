@@ -66,13 +66,14 @@
 
   <div class="clips-stage-grid">
     {# Left: Rendered MP4 player OR live approximate CSS preview #}
+    {% set show_video = c.video_url and not c.stale %}
     <div class="clips-preview-col">
       <div class="clips-preview-tabs">
-        <button type="button" class="clips-tab-btn is-active" data-preview-mode="approx">Live preview (approximate)</button>
-        <button type="button" class="clips-tab-btn" data-preview-mode="video"{% if not c.video_url %} disabled{% endif %}>Rendered MP4</button>
+        <button type="button" class="clips-tab-btn{{ ' is-active' if not show_video }}" data-preview-mode="approx">Live preview (approximate)</button>
+        <button type="button" class="clips-tab-btn{{ ' is-active' if show_video }}" data-preview-mode="video"{% if not c.video_url %} disabled{% endif %}>Rendered MP4</button>
       </div>
 
-      <div class="clips-approx-wrap" data-preview-pane="approx">
+      <div class="clips-approx-wrap" data-preview-pane="approx"{% if show_video %} hidden{% endif %}>
         <div class="clips-stage aspect-{{ c.aspect | replace(':', '-') }} framing-{{ c.framing }}" id="clips-live-stage" style="--crop-x: {{ (c.crop_x * 100) | round(1) }}%">
           {% set preview_img = c.cover_url or (strip_times[0].url if strip_times else '') %}
           <div class="clips-stage-bg"{% if preview_img %} style="background-image: url('{{ preview_img }}')"{% endif %}></div>
@@ -91,7 +92,7 @@
         <small class="muted clips-preview-note">Approximate CSS framing preview · exact fonts, blur, and loudnorm apply on render.</small>
       </div>
 
-      <div class="clips-video-wrap" data-preview-pane="video" hidden>
+      <div class="clips-video-wrap" data-preview-pane="video"{% if not show_video %} hidden{% endif %}>
         {% if c.video_url %}
         <video id="clips-rendered-video" src="{{ c.video_url }}" poster="{{ c.cover_url or '' }}" playsinline controls preload="metadata"></video>
         <small class="muted">Rendered revision {{ c.rendered_rev }}{% if c.stale %} (older than current rev {{ c.revision }}){% endif %}{% if c.output_size %} · {{ c.output_size | size }}{% endif %}</small>
