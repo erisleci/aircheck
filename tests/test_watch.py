@@ -1275,7 +1275,7 @@ def test_continuity_keeps_an_unidentified_film_open(tmp_path: Path):
         probe = watch.ProbeResult(kind="unknown", confidence="low")
         watch.apply_probe(conn, s, w(), probe, seg_ts=ts, seg_end_ts=ts + 120, now=ts + 140)
     row = conn.execute("SELECT * FROM watch_airings WHERE id = ?", (cur["id"],)).fetchone()
-    assert row["status"] != "watching"
+    assert row["ended_at"] is not None  # over; matched often enough to be saved
     assert row["ended_at"] >= t0 + 1920
     conn.close()
 
@@ -1494,6 +1494,37 @@ def _split_watch(tmp_path: Path):
 
 CAROL = {"kind": "movie", "title": "A Christmas Carol", "tmdb_id": 1, "wanted": True}
 KLAUS = {"kind": "movie", "title": "Klaus", "tmdb_id": 2, "wanted": False}
+
+
+@pytest.mark.parametrize(
+    ("matches", "series_probes", "expected"),
+    [
+        ((53, 59, 65, 71), 1, "recorded"),
+        ((58, 68), 1, "skipped"),  # one medium reading, and little to back it
+        ((53, 59, 65, 71), 2, "skipped"),  # the series was named twice: it was on
+    ],
+)
+def test_a_misread_scene_does_not_make_a_film_too_short(
+    tmp_path: Path, matches: tuple[int, ...], series_probes: int, expected: str
+):
+    # Hercules and Xena: unknown for 33 min, once "Mummies Alive!", then named (medium)
+    # 43 min in and only matched by its pictures after that.
+    conn, probe, _ = _split_watch(tmp_path)
+    probe(0, **KLAUS)
+    probe(5, **KLAUS)
+    for m in (25, 29, 31):
+        probe(m)
+    for m in (38, 41)[:series_probes]:
+        probe(m, "episode", "Mummies Alive!")
+    probe(48, **{**CAROL, "confidence": "medium"})
+    for m in matches:
+        probe(m, continues=True)
+    probe(78, **KLAUS)
+    probe(81, **KLAUS)
+    probe(140, **KLAUS)  # past the wait before a save
+    film = conn.execute("SELECT * FROM watch_airings WHERE tmdb_id = 1").fetchone()
+    assert film["status"] == expected
+    conn.close()
 
 
 @pytest.mark.parametrize(

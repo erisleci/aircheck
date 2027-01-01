@@ -60,6 +60,8 @@ MAX_AD_BREAK_S = 15 * 60  # promo/unknown gap tolerated inside one movie
 PAD_BEFORE_S = 180  # padding added before detected start when exporting
 PAD_AFTER_S = 180  # padding added after detected end when exporting
 WIDEN_S = 35 * 60  # how far an export may reach past a guessed boundary (see export_span)
+REACH_BACK_S = 50 * 60  # the same before a start: some films are recognised only then
+SAME_PICTURES = 3  # continuity matches that make up for a title read with medium confidence
 # A film that seems over is saved only once it can no longer be reopened (WIDEN_S after its
 # end), plus the time a late probe may take.
 EXPORT_AFTER_S = WIDEN_S + 10 * 60
@@ -1586,7 +1588,7 @@ def finalize_airing(
         skip_reason = f"not a film ({airing['kind']})"
     elif duration_s < MIN_MOVIE_S and not (
         airing["wanted"] == 1
-        and airing["confidence"] == "high"
+        and (airing["confidence"] == "high" or _pictures_agree(conn, airing))
         and duration_s >= MIN_SEEN_S
         and possible_run_s(conn, airing, next_ts) >= MIN_MOVIE_S
     ):
@@ -1818,7 +1820,7 @@ def export_span(conn: sqlite3.Connection, airing: sqlite3.Row) -> tuple[int, int
     ).fetchone()[0]
     start = airing["started_at"]
     if prev is not None:
-        start = max(min(start, prev), start - WIDEN_S)
+        start = max(min(start, prev), start - REACH_BACK_S)
     following = conn.execute(
         f"""SELECT MIN(segment_ts) FROM watch_probes
             WHERE watch_id = ? AND segment_ts > ? AND airing_id IS NOT ?
@@ -1830,12 +1832,24 @@ def export_span(conn: sqlite3.Connection, airing: sqlite3.Row) -> tuple[int, int
     return start - PAD_BEFORE_S, end + PAD_AFTER_S
 
 
+def _pictures_agree(conn: sqlite3.Connection, airing: sqlite3.Row) -> bool:
+    """Whether a film named with medium confidence was then matched by its pictures
+    (`check_continuity`) often enough to trust that one film was on."""
+    n = conn.execute(
+        "SELECT COUNT(*) FROM watch_probes WHERE airing_id = ? AND kind = 'unknown'",
+        (airing["id"],),
+    ).fetchone()[0]
+    return airing["confidence"] == "medium" and n >= SAME_PICTURES
+
+
 def possible_run_s(
     conn: sqlite3.Connection, airing: sqlite3.Row, next_ts: int | None = None
 ) -> int:
     """The longest a closed airing can have run: from the last time another programme was
     identified before it to the first time one was after it. The measured run starts at
-    the first probe that recognised the film, which can be half an hour in."""
+    the first probe that recognised the film, which can be half an hour in. A series named
+    by one probe only, right after an unidentified one, is no boundary: that is how a
+    misread scene of the film itself looks ("Mummies Alive!" in Hercules and Xena)."""
     other = "(a.tmdb_id IS NULL OR a.tmdb_id IS NOT :tmdb)"
     ids = {
         "watch": airing["watch_id"],
@@ -1852,11 +1866,21 @@ def possible_run_s(
                 UNION ALL
                 SELECT a.segment_ts + {2 * recorder.SEGMENT_S} FROM watch_probes a
                 WHERE a.watch_id = :watch AND a.airing_id IS NULL AND a.segment_ts < :start
-                  AND a.kind IN ('movie', 'episode') AND {other})""",
+                  AND a.kind IN ('movie', 'episode') AND {other}
+                  AND NOT (
+                      a.kind = 'episode'
+                      AND (SELECT b.kind FROM watch_probes b
+                           WHERE b.watch_id = a.watch_id AND b.segment_ts < a.segment_ts
+                           ORDER BY b.segment_ts DESC LIMIT 1) IS 'unknown'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM watch_probes b
+                          WHERE b.watch_id = a.watch_id AND b.id != a.id
+                            AND b.title = a.title
+                            AND ABS(b.segment_ts - a.segment_ts) <= {REACH_BACK_S})))""",
         ids,
     ).fetchone()[0]
     if prev is not None:
-        start = max(min(start, prev), start - WIDEN_S)
+        start = max(min(start, prev), start - REACH_BACK_S)
     following = conn.execute(
         f"""SELECT MIN(a.segment_ts) FROM watch_probes a
             WHERE a.watch_id = :watch AND a.segment_ts > :seen AND a.airing_id IS NOT :id
@@ -2898,7 +2922,7 @@ class Watcher(threading.Thread):
             (wid,),
         ).fetchone()[0]
         if ending is not None:  # not saved yet
-            keep_from = min(keep_from, ending - WIDEN_S - PAD_BEFORE_S - 120)
+            keep_from = min(keep_from, ending - REACH_BACK_S - PAD_BEFORE_S - 120)
         seg_dir = watch_segments_dir(self.s, wid)
         for s, p in recorder.segments(seg_dir):
             if s < keep_from:
