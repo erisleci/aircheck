@@ -4,6 +4,8 @@ import html
 import json
 import re
 import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -116,9 +118,12 @@ def test_guide_never_hides_running_or_failed_recordings(web):  # noqa: F811
 
 def test_guide_pages_and_searches_the_schedule(web):  # noqa: F811
     client, conn = web
-    day = int(time.time()) + 86400
-    # Tomorrow at noon, whatever the hour is now.
-    start = day - (day + time.localtime(day).tm_gmtoff) % 86400 + 12 * 3600
+    tz = ZoneInfo(client.app.state.settings.tz)
+    # Tomorrow at noon in the app's configured timezone, whatever the host TZ is.
+    tomorrow = datetime.now(tz).replace(hour=12, minute=0, second=0, microsecond=0) + timedelta(
+        days=1
+    )
+    start = int(tomorrow.timestamp())
     with conn:
         conn.executemany(
             """INSERT INTO epg_programmes (channel, provider, start, end, title, kind)
