@@ -35,7 +35,7 @@ import numpy as np
 
 from . import jobs
 from .normalize import fold, normalize, person_key
-from .reference import dub_key
+from .reference import dub_key, other_numbered_dub
 
 log = logging.getLogger(__name__)
 
@@ -741,7 +741,10 @@ def _cast_state(
         return "none", set(), dubs
     want = dub_key(label)
     if want:
-        mine = [d for d in dubs if d["key"] == want and d["cast"]]
+        mine = [
+            d for d in dubs
+            if d["key"] == want and d["cast"] and not other_numbered_dub(d["studio"], label)
+        ]  # fmt: skip
         if not mine:
             return "none", set(), dubs
         return "known", set(max(mine, key=lambda d: len(d["cast"]))["cast"]), dubs
