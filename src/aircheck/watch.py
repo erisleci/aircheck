@@ -2785,6 +2785,7 @@ class Watcher(threading.Thread):
                 probe = self._verify_if_needed(
                     conn, watch, probe, built[0], segs, seg_dir, now, det, verifier, bool(ctx)
                 )
+                probe.sheet_path = built[0]  # what is on now, not the verifier's older frames
                 probe = check_continuity(conn, watch, probe, built[0], seg_dir, det, now)
             apply_probe(
                 conn,
@@ -2839,7 +2840,12 @@ class Watcher(threading.Thread):
                 if watch["current_airing_id"]
                 else None
             )
-            open_segs = _opening_verify_segments(seg_dir, segs, cur)
+            # Another film's opening would only talk the model out of a correct reading.
+            open_segs = (
+                _opening_verify_segments(seg_dir, segs, cur)
+                if cur is not None and _same_programme(cur, probe)
+                else None
+            )
             if open_segs:
                 vpath = sheet.with_name(f"{now}-verify.jpg")
                 vbuilt = build_contact_sheet(open_segs, vpath)

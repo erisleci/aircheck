@@ -686,6 +686,77 @@ def test_should_verify_and_two_tier_verification(tmp_path: Path):
     conn.close()
 
 
+def test_opening_frames_only_verify_the_film_they_belong_to(tmp_path: Path, monkeypatch):
+    """Another film came on while the last one was still open: its opening frames must not
+    overrule the new reading, and the page shows what is on now."""
+    s = _make_settings(tmp_path)
+    conn = db.connect(s.db_path)
+    db.migrate(conn)
+    wid = watch.create_watch(
+        conn,
+        source_id=_add_source(conn, "dedicated"),
+        stream_name="KIDS",
+        stream_url="http://example.invalid/live/1.ts",
+    )
+    t0 = 1_700_000_000
+    seg_dir = watch.watch_segments_dir(s, wid)
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(12):
+        (seg_dir / f"{t0 + i * 60}.ts").write_bytes(b"x")
+    segs = [(t0 + i * 60, seg_dir / f"{t0 + i * 60}.ts") for i in (10, 11)]
+
+    def w():
+        return conn.execute("SELECT * FROM stream_watches WHERE id = ?", (wid,)).fetchone()
+
+    def film(title: str, year: int, wanted: bool) -> watch.ProbeResult:
+        return watch.ProbeResult(
+            kind="movie", title=title, year=year, confidence="high", wanted=wanted
+        )
+
+    watch.apply_probe(
+        conn, s, w(), film("Old Film", 2013, False), seg_ts=t0, seg_end_ts=t0 + 60, now=t0 + 60
+    )
+    with conn:
+        conn.execute("UPDATE watch_airings SET started_at = ?, joined_mid = 0", (t0,))
+
+    def fake_sheet(paths, out, **kw):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"x")
+        return out, len(paths)
+
+    monkeypatch.setattr(watch, "build_contact_sheet", fake_sheet)
+    monkeypatch.setattr(watch, "resolve_probe", lambda conn, s, p: p)
+    monkeypatch.setattr(watch.recorder, "segment_length", lambda p: 60.0)
+    sheet = watch.watch_sheets_dir(s, wid) / f"{t0 + 720}.jpg"
+    seen: list[str] = []
+
+    def run(title: str, year: int) -> watch.ProbeResult:
+        def det(p: Path, context: str | None = None) -> watch.ProbeResult:
+            seen.append(p.name)
+            res = film(title, year, True)
+            res.sheet_path = p
+            return res
+
+        watcher = watch.Watcher(s, lambda: db.connect(s.db_path))
+        try:
+            out = watcher._verify_if_needed(
+                conn, w(), det(sheet), sheet, segs, seg_dir, t0 + 720, det, det, False
+            )
+            watcher._run_probe(wid, segs, det, det, t0 + 720, t0)
+        finally:
+            watcher._pool.shutdown(wait=False)
+        return out
+
+    run("Old Film", 2013)
+    assert f"{t0 + 720}-verify.jpg" in seen  # its own opening still helps
+    shown = conn.execute("SELECT sheet_path FROM watch_probes ORDER BY id DESC").fetchone()[0]
+    assert shown == str(sheet)
+    seen.clear()
+    run("New Film", 2012)
+    assert set(seen) == {sheet.name}
+    conn.close()
+
+
 def test_maybe_probe_skips_stale_segments(tmp_path: Path):
     s = _make_settings(tmp_path)
     conn = db.connect(s.db_path)
