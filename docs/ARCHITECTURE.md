@@ -71,7 +71,7 @@ The `[tmdbid-N]` tag lets Jellyfin match folders without guessing. Files named `
 
 Everything lives in one SQLite database at `catalog.db` in WAL mode, managed by 23 numbered SQL migrations:
 
-- `titles` stores movies, shows, and episodes with `tmdb_id`, localized titles, `year`, and `animated`.
+- `titles` stores movies, shows, and episodes with `tmdb_id`, localized titles, `year`, and `animated`. `default_dub` names the `copies.dub_label` to offer first when a film has several. Two dubs of a film by one studio are labelled `Studio (1st dub)` and `Studio (2nd dub)`.
 - `aliases` maps normalized alternative titles to a `titles` row along with provenance. Matching checks this table first so you only confirm a title once.
 - `copies` holds one row per file on disk, including `title_id`, `dub_label`, `audio_lang`, resolution, duration, size, `health`, `health_notes`, `needs_trim`, and `needs_episode`.
 - `epg_programmes` and `epg_matches` keep permanent airing history across all configured channels.

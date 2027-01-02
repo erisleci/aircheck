@@ -745,6 +745,14 @@ def test_export_catalog_schema_allowlist_and_published_filter(settings, tmp_path
         # With include_unpublished=True, both c1 and c2 appear
         preview = export_catalog(conn, settings, include_unpublished=True, now=fixed_now)
         assert [d["id"] for d in preview["movies"][0]["dubs"]] == [c1, c2]
+        assert not any("default" in d for d in preview["movies"][0]["dubs"])
+
+        # The dub chosen for a film is marked, and only that one
+        label = conn.execute("SELECT dub_label FROM copies WHERE id = ?", (c2,)).fetchone()[0]
+        with conn:
+            conn.execute("UPDATE titles SET default_dub = ? WHERE id = ?", (label, t1))
+        preview = export_catalog(conn, settings, include_unpublished=True, now=fixed_now)
+        assert [d.get("default") for d in preview["movies"][0]["dubs"]] == [None, True]
 
         # Cascade delete works on published_copies
         with conn:

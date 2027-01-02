@@ -359,6 +359,11 @@ def test_relabel_renames_file_and_nfo(env):
     assert "Dub: Jess Discographic" in tags
     row = conn.execute("SELECT dub_label, path FROM copies").fetchone()
     assert (row["dub_label"], row["path"]) == ("Jess Discographic", str(new))
+    # The film's default dub is kept by label, so it follows a new one.
+    conn.execute("UPDATE titles SET default_dub = 'Jess Discographic'")
+    ing.relabel(r.copy_id, "Jess Discographic (1st dub)")
+    assert conn.execute("SELECT default_dub FROM titles").fetchone()[0].endswith("(1st dub)")
+    ing.relabel(r.copy_id, "Jess Discographic")
     # A second copy can't take a label the film already has.
     r2 = ing.ingest(make_clip(inbox(s) / "y.mp4"), Hints(tmdb_id=808, dub_label="Other"))
     with pytest.raises(IngestError):

@@ -435,6 +435,10 @@ class Ingester:
                 "UPDATE copies SET dub_label = ?, path = ? WHERE id = ?",
                 (label, str(dest), copy_id),
             )
+            self.conn.execute(
+                "UPDATE titles SET default_dub = ? WHERE id = ? AND default_dub = ?",
+                (label, c["title_id"], c["dub_label"]),
+            )
         if self.refresh and dest != src:
             self.refresh()
         return dest

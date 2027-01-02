@@ -1286,7 +1286,7 @@ def export_catalog(
                        pc.r2_key, pc.output_size, pc.output_width, pc.output_height,
                        pc.output_duration_s,
                        t.tmdb_id, t.title_sq, t.title_en, t.original_title, t.year,
-                       t.animated, t.poster_url, t.overview, t.created_at
+                       t.animated, t.poster_url, t.overview, t.created_at, t.default_dub
                 FROM copies c
                 JOIN titles t ON t.id = c.title_id
                 LEFT JOIN published_copies pc ON pc.copy_id = c.id
@@ -1302,7 +1302,7 @@ def export_catalog(
                        NULL AS r2_key, NULL AS output_size, NULL AS output_width,
                        NULL AS output_height, NULL AS output_duration_s,
                        t.tmdb_id, t.title_sq, t.title_en, t.original_title, t.year,
-                       t.animated, t.poster_url, t.overview, t.created_at
+                       t.animated, t.poster_url, t.overview, t.created_at, t.default_dub
                 FROM copies c
                 JOIN titles t ON t.id = c.title_id
                 WHERE t.kind = 'movie' AND c.health <> 'bad' AND c.needs_trim = 0
@@ -1320,7 +1320,7 @@ def export_catalog(
                        pc.r2_key, pc.output_size, pc.output_width, pc.output_height,
                        pc.output_duration_s,
                        t.tmdb_id, t.title_sq, t.title_en, t.original_title, t.year,
-                       t.animated, t.poster_url, t.overview, t.created_at
+                       t.animated, t.poster_url, t.overview, t.created_at, t.default_dub
                 FROM published_copies pc
                 JOIN copies c ON c.id = pc.copy_id
                 JOIN titles t ON t.id = c.title_id
@@ -1392,6 +1392,7 @@ def export_catalog(
                     "height": int(height_val) if height_val is not None else None,
                     "sizeBytes": int(size_val or 0),
                     "cast": _cast_for_copy(conn, title_id, cid, studio),
+                    **({"default": True} if r["dub_label"] == first["default_dub"] else {}),
                 }
             )
 

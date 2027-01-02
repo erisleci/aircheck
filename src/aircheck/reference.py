@@ -67,6 +67,16 @@ def dub_key(label: str | None) -> str | None:
     return studio_key(label.removesuffix(" Dub"))
 
 
+_DUB_NUMBER = re.compile(r"\((\d+)(?:st|nd|rd|th) dub\)", re.IGNORECASE)
+
+
+def other_numbered_dub(a: str | None, b: str | None) -> bool:
+    """Whether two labels name different dubs by one studio: '(1st dub)' and '(2nd dub)'.
+    dub_key() drops what is in brackets, so it takes them for the same."""
+    na, nb = (_DUB_NUMBER.search(x or "") for x in (a, b))
+    return bool(na and nb and na[1] != nb[1])
+
+
 def standing(conn: sqlite3.Connection, ref: sqlite3.Row) -> dict:
     """The film's state, and each reference dub's: in the library, queued, or neither."""
     dubs = conn.execute(
@@ -221,6 +231,7 @@ def extras_for(conn: sqlite3.Connection, title_id: int, dub_label: str | None) -
                ORDER BY position""",
             (r["id"],),
         )
+        if not other_numbered_dub(d["studio"], dub_label)
     ]
     key = _studio_by_voices(conn, dubs)
     assumed = want is None
