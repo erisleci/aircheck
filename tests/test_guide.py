@@ -1,4 +1,7 @@
+import atexit
 import json
+import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -583,17 +586,32 @@ def test_parse_xmltv_plain_and_gzipped():
         assert p["year"] == 1994 and epg.animated(p)
 
 
+_GUIDE_MEDIA_TMP = tempfile.TemporaryDirectory(prefix="aircheck-test-guide-")
+atexit.register(_GUIDE_MEDIA_TMP.cleanup)
+_GUIDE_CLIPS: dict[tuple[bool, float, str, str], Path] = {}
+_REPLAY_SRC: Path | None = None
+_REPLAY_CLIPS: dict[tuple[bool, bool], Path] = {}
+
+
 def make_clip(path, black: bool, seconds=3, size="320x240", acodec="aac"):
     import subprocess
 
-    video = f"color=c=black:s={size}:r=25" if black else f"testsrc=s={size}:r=25"
-    audio = "anullsrc=r=48000:cl=stereo" if black else "sine=f=440:r=48000"
-    subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", video,
-         "-f", "lavfi", "-i", audio, "-t", str(seconds), "-c:v", "libx264", "-c:a", acodec,
-         "-f", "mpegts", str(path)],
-        check=True,
-    )  # fmt: skip
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    key = (black, seconds, size, acodec)
+    cached = _GUIDE_CLIPS.get(key)
+    if cached is None:
+        cached = Path(_GUIDE_MEDIA_TMP.name) / f"clip_{len(_GUIDE_CLIPS)}.ts"
+        video = f"color=c=black:s={size}:r=25" if black else f"testsrc=s={size}:r=25"
+        audio = "anullsrc=r=48000:cl=stereo" if black else "sine=f=440:r=48000"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", video,
+             "-f", "lavfi", "-i", audio, "-t", str(seconds), "-c:v", "libx264", "-c:a", acodec,
+             "-f", "mpegts", str(cached)],
+            check=True,
+        )  # fmt: skip
+        _GUIDE_CLIPS[key] = cached
+    shutil.copy2(cached, dst)
 
 
 def test_blank_spots_the_providers_stand_in_picture(tmp_path):
@@ -1035,37 +1053,49 @@ def replayed_clip(path, replay: bool = True, picture_too: bool = True):
     """20 s of a moving picture that never repeats (rule 30) and noise; with `replay`,
     then seconds 8-20 again (the provider jumping 12 s back), or only the sound again
     with `picture_too` off."""
+    global _REPLAY_SRC
     import subprocess
 
-    src = path.with_suffix(".src.ts")
-    subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-         "-f", "lavfi", "-i", "cellauto=s=80x60:rule=30:r=25,scale=320:240:flags=neighbor",
-         "-f", "lavfi", "-i", "anoisesrc=color=pink:seed=3:r=48000,lowpass=3000",
-         "-t", "32", "-c:v", "libx264", "-c:a", "mp2", "-f", "mpegts", str(src)],
-        check=True,
-    )  # fmt: skip
-    if not replay:
-        v, a = "[0:v]trim=0:32,setpts=PTS-STARTPTS[v]", "[0:a]atrim=0:32,asetpts=PTS-STARTPTS[a]"
-    else:
-        a = (
-            "[0:a]asplit[a1][a2];[a1]atrim=0:20,asetpts=PTS-STARTPTS[x];"
-            "[a2]atrim=8:20,asetpts=PTS-STARTPTS[y];[x][y]concat=n=2:v=0:a=1[a]"
-        )
-        # without the picture: the video just carries on (20-32 s), never repeating
-        cut = "8:20" if picture_too else "20:32"
-        v = (
-            f"[0:v]split[v1][v2];[v1]trim=0:20,setpts=PTS-STARTPTS[p];"
-            f"[v2]trim={cut},setpts=PTS-STARTPTS[q];[p][q]concat=n=2:v=1:a=0[v]"
-        )
-    subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(src),
-         "-filter_complex", f"{v};{a}", "-map", "[v]", "-map", "[a]",
-         "-c:v", "libx264", "-c:a", "mp2", "-f", "mpegts", str(path)],
-        check=True,
-    )  # fmt: skip
-    src.unlink()
-    return path
+    key = (replay, picture_too)
+    cached = _REPLAY_CLIPS.get(key)
+    if cached is None:
+        if _REPLAY_SRC is None:
+            _REPLAY_SRC = Path(_GUIDE_MEDIA_TMP.name) / "replay.src.ts"
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                 "-f", "lavfi", "-i", "cellauto=s=80x60:rule=30:r=25,scale=320:240:flags=neighbor",
+                 "-f", "lavfi", "-i", "anoisesrc=color=pink:seed=3:r=48000,lowpass=3000",
+                 "-t", "32", "-c:v", "libx264", "-c:a", "mp2", "-f", "mpegts", str(_REPLAY_SRC)],
+                check=True,
+            )  # fmt: skip
+        cached = Path(_GUIDE_MEDIA_TMP.name) / f"replay_{int(replay)}_{int(picture_too)}.ts"
+        if not replay:
+            v, a = (
+                "[0:v]trim=0:32,setpts=PTS-STARTPTS[v]",
+                "[0:a]atrim=0:32,asetpts=PTS-STARTPTS[a]",
+            )
+        else:
+            a = (
+                "[0:a]asplit[a1][a2];[a1]atrim=0:20,asetpts=PTS-STARTPTS[x];"
+                "[a2]atrim=8:20,asetpts=PTS-STARTPTS[y];[x][y]concat=n=2:v=0:a=1[a]"
+            )
+            # without the picture: the video just carries on (20-32 s), never repeating
+            cut = "8:20" if picture_too else "20:32"
+            v = (
+                f"[0:v]split[v1][v2];[v1]trim=0:20,setpts=PTS-STARTPTS[p];"
+                f"[v2]trim={cut},setpts=PTS-STARTPTS[q];[p][q]concat=n=2:v=1:a=0[v]"
+            )
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(_REPLAY_SRC),
+             "-filter_complex", f"{v};{a}", "-map", "[v]", "-map", "[a]",
+             "-c:v", "libx264", "-c:a", "mp2", "-f", "mpegts", str(cached)],
+            check=True,
+        )  # fmt: skip
+        _REPLAY_CLIPS[key] = cached
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cached, dst)
+    return dst
 
 
 def test_replay_at_spots_a_provider_sending_its_buffer_again(tmp_path):
