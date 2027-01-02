@@ -16,7 +16,7 @@ def tune(seed: int) -> str:
     a, b = 1 + seed * 0.0137, 1 + seed * 0.0291
     return (
         f"aevalsrc=0.5*sin(2*PI*t*220*pow(2\\,floor(12*abs(sin(floor(t*4)*{a}*12.9898)))/12))"
-        f"+0.3*sin(2*PI*t*330*pow(2\\,floor(12*abs(sin(floor(t*3)*{b}*7.233)))/12)):s=48000"
+        f"+0.3*sin(2*PI*t*330*pow(2\\,floor(12*abs(sin(floor(t*3)*{b}*7.233)))/12)):s=16000"
     )
 
 
@@ -66,10 +66,32 @@ def recording(parts, out, i: int, sound_late_s: float = 0.0):
     return out
 
 
+@pytest.fixture(scope="module")
+def learned_db(parts, tmp_path_factory):
+    """Three hand-trimmed recordings learned once per module, cloned into each test's DB."""
+    d = tmp_path_factory.mktemp("learned")
+    c = db.connect(d / "learned.db")
+    db.migrate(c)
+    for i in range(3):  # three trims by hand teach it
+        rec = recording(parts, d / f"r{i}.mkv", i)
+        cid = add_copy(c, rec, i)
+        assert autotrim.learn(c, copy(c, cid), rec, 50.0, 140.0) == 2
+    yield c
+    c.close()
+
+
 @pytest.fixture
 def conn(tmp_path):
     c = db.connect(tmp_path / "catalog.db")
     db.migrate(c)
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def trained_conn(learned_db, tmp_path):
+    c = db.connect(tmp_path / "catalog.db")
+    learned_db.backup(c)
     yield c
     c.close()
 
@@ -87,11 +109,8 @@ def copy(conn, cid):
     return conn.execute("SELECT * FROM copies WHERE id = ?", (cid,)).fetchone()
 
 
-def test_a_film_is_cut_where_the_channels_idents_play(parts, conn, tmp_path):
-    for i in range(3):  # three trims by hand teach it
-        cid = add_copy(conn, recording(parts, tmp_path / f"r{i}.mkv", i), i)
-        assert autotrim.learn(conn, copy(conn, cid), tmp_path / f"r{i}.mkv", 50.0, 140.0) == 2
-
+def test_a_film_is_cut_where_the_channels_idents_play(parts, trained_conn, tmp_path):
+    conn = trained_conn
     cid = add_copy(conn, recording(parts, tmp_path / "new.mkv", 3), 3)
     p = autotrim.plan(conn, copy(conn, cid))
     assert p.sure, p.why
@@ -106,10 +125,8 @@ def test_a_film_is_cut_where_the_channels_idents_play(parts, conn, tmp_path):
     assert autotrim.run(conn, cid) is None
 
 
-def test_sound_out_of_step_with_the_picture_is_not_trimmed_around(parts, conn, tmp_path):
-    for i in range(3):
-        cid = add_copy(conn, recording(parts, tmp_path / f"r{i}.mkv", i), i)
-        autotrim.learn(conn, copy(conn, cid), tmp_path / f"r{i}.mkv", 50.0, 140.0)
+def test_sound_out_of_step_with_the_picture_is_not_trimmed_around(parts, trained_conn, tmp_path):
+    conn = trained_conn
     cid = add_copy(conn, recording(parts, tmp_path / "late.mkv", 4, sound_late_s=6), 4)
     p = autotrim.plan(conn, copy(conn, cid))
     assert not p.sure and "out of step" in p.why
@@ -124,11 +141,8 @@ def test_too_few_trims_to_learn_from(parts, conn, tmp_path):
     assert not p.sure and "only 1 trims" in p.why
 
 
-def test_unknown_channel_recording_tries_learned_channels(parts, conn, tmp_path):
-    for i in range(3):
-        cid = add_copy(conn, recording(parts, tmp_path / f"r{i}.mkv", i), i)
-        assert autotrim.learn(conn, copy(conn, cid), tmp_path / f"r{i}.mkv", 50.0, 140.0) == 2
-
+def test_unknown_channel_recording_tries_learned_channels(parts, trained_conn, tmp_path):
+    conn = trained_conn
     rec_path = recording(parts, tmp_path / "external.mkv", 5)
     with conn:
         cid = conn.execute(

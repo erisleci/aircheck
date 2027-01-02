@@ -33,13 +33,24 @@ def episode(tmp_path_factory):
     return piece(tmp_path_factory.mktemp("ep") / "episode.ts", 300, 90)
 
 
-def test_a_replay_is_found_in_sound_and_picture(episode, tmp_path):
-    bad = cut_together(episode, tmp_path / "bad.mkv", [(0, 50), (40, 50), (58, 90)])
-    found = checks.replays(bad)
+@pytest.fixture(scope="module")
+def bad_episode(episode, tmp_path_factory):
+    return cut_together(
+        episode, tmp_path_factory.mktemp("bad") / "bad.mkv", [(0, 50), (40, 50), (58, 90)]
+    )
+
+
+@pytest.fixture(scope="module")
+def clean_episode(episode, tmp_path_factory):
+    return cut_together(episode, tmp_path_factory.mktemp("clean") / "ok.mkv", [(0, 90)])
+
+
+def test_a_replay_is_found_in_sound_and_picture(bad_episode, clean_episode):
+    found = checks.replays(bad_episode)
     assert len(found) == 1, found
     r = found[0]
     assert 48 <= r["at_s"] <= 51 and 9 <= r["lag_s"] <= 11, r
-    assert checks.replays(cut_together(episode, tmp_path / "ok.mkv", [(0, 90)])) == []
+    assert checks.replays(clean_episode) == []
 
 
 def test_a_hole_in_the_sound(episode, tmp_path):
@@ -62,12 +73,13 @@ def conn(tmp_path):
     c.close()
 
 
-def test_a_clean_repeat_is_swapped_in(episode, conn, tmp_path):
+def test_a_clean_repeat_is_swapped_in(episode, bad_episode, conn, tmp_path):
     # The first airing replayed 10 s and lost 8 s after them; the repeat aired whole,
     # between other programmes.
     lib = tmp_path / "lib"
     lib.mkdir()
-    first = cut_together(episode, lib / "Show S01E01.mkv", [(0, 50), (40, 50), (58, 90)])
+    first = lib / "Show S01E01.mkv"
+    shutil.copy2(bad_episode, first)
     ads = [piece(tmp_path / f"ad{i}.ts", 400 + i, 30) for i in range(2)]
     lst = tmp_path / "rep.txt"
     lst.write_text("".join(f"file '{p}'\n" for p in (ads[0], episode, ads[1])))
@@ -119,8 +131,9 @@ def test_the_next_episodes_opening_doesnt_hide_the_copy():
     assert checks._chain(runs) == [(0, 867 * p, 244 * p), (912 * p, 1311 * p, 258 * p)]
 
 
-def test_a_copy_without_faults_keeps_its_file(episode, conn, tmp_path):
-    good = cut_together(episode, tmp_path / "good.mkv", [(0, 90)])
+def test_a_copy_without_faults_keeps_its_file(episode, clean_episode, conn, tmp_path):
+    good = tmp_path / "good.mkv"
+    shutil.copy2(clean_episode, good)
     with conn:
         cid = conn.execute(
             """INSERT INTO copies (path, duration_s, source_kind, health, needs_trim)

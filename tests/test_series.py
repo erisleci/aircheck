@@ -1,5 +1,8 @@
+import atexit
 import json
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -204,28 +207,46 @@ def test_a_film_takes_the_place_of_an_episode(conn, settings):
 # ---- ingest ----------------------------------------------------------------------
 
 
+_EPISODE_CACHE_TMP = tempfile.TemporaryDirectory(prefix="aircheck-test-series-")
+atexit.register(_EPISODE_CACHE_TMP.cleanup)
+_EPISODE_CACHE: dict[tuple[int, float, float], Path] = {}
+
+
 def make_episode(path: Path, seed: int, seconds=60, pad_s=0.0) -> Path:
     """A clip whose audio is noise from `seed` (the "episode"), after pad_s of other
     noise (the end of the last programme)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    audio = f"anoisesrc=seed={seed}:color=pink:d={seconds}:r=22050"
-    cmd = ["ffmpeg", "-v", "error", "-y"]
-    if pad_s:
-        cmd += ["-f", "lavfi", "-i", f"anoisesrc=seed=999:color=pink:d={pad_s}:r=22050"]
-    cmd += [
-        "-f",
-        "lavfi",
-        "-i",
-        audio,
-        "-f",
-        "lavfi",
-        "-i",
-        f"testsrc2=s=160x120:d={seconds + pad_s}",
-    ]
-    if pad_s:
-        cmd += ["-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1[a]", "-map", "[a]", "-map", "2:v"]
-    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-g", "5", "-c:a", "aac", str(path)]
-    subprocess.run(cmd, check=True)
+    key = (seed, seconds, pad_s)
+    cached = _EPISODE_CACHE.get(key)
+    if cached is None:
+        cached = Path(_EPISODE_CACHE_TMP.name) / f"ep_{len(_EPISODE_CACHE)}.ts"
+        audio = f"anoisesrc=seed={seed}:color=pink:d={seconds}:r=22050"
+        cmd = ["ffmpeg", "-v", "error", "-y"]
+        if pad_s:
+            cmd += ["-f", "lavfi", "-i", f"anoisesrc=seed=999:color=pink:d={pad_s}:r=22050"]
+        cmd += [
+            "-f",
+            "lavfi",
+            "-i",
+            audio,
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=s=160x120:d={seconds + pad_s}",
+        ]
+        if pad_s:
+            cmd += [
+                "-filter_complex",
+                "[0:a][1:a]concat=n=2:v=0:a=1[a]",
+                "-map",
+                "[a]",
+                "-map",
+                "2:v",
+            ]
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-g", "5", "-c:a", "aac", str(cached)]
+        subprocess.run(cmd, check=True)
+        _EPISODE_CACHE[key] = cached
+    shutil.copy2(cached, path)
     return path
 
 

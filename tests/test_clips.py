@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +17,10 @@ import pytest
 
 from aircheck import clips, db, jobs, publish, storage
 from aircheck.tmdb import TmdbMovie
+
+_CLIPS_MEDIA_TMP = tempfile.TemporaryDirectory(prefix="aircheck-test-clips-")
+atexit.register(_CLIPS_MEDIA_TMP.cleanup)
+_CLIPS_MEDIA_CACHE: dict[tuple, Path] = {}
 
 
 def _make_synthetic_movie(
@@ -28,6 +35,21 @@ def _make_synthetic_movie(
     with_scene_cut_and_silence: bool = False,
 ) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    key = (
+        path.suffix.lower(),
+        duration_s,
+        size,
+        sar,
+        interlaced,
+        full_range,
+        two_audio,
+        with_scene_cut_and_silence,
+    )
+    cached = _CLIPS_MEDIA_CACHE.get(key)
+    if cached is not None:
+        shutil.copy2(cached, path)
+        return path
+    target = Path(_CLIPS_MEDIA_TMP.name) / f"movie_{len(_CLIPS_MEDIA_CACHE)}{path.suffix}"
     if with_scene_cut_and_silence:
         # 2s red + 440Hz tone, 1s silence + black, 3s blue + 880Hz tone
         cmd = [
@@ -71,9 +93,11 @@ def _make_synthetic_movie(
             "yuv420p",
             "-c:a",
             "aac",
-            str(path),
+            str(target),
         ]
         subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        _CLIPS_MEDIA_CACHE[key] = target
+        shutil.copy2(target, path)
         return path
 
     vfilters = []
@@ -121,8 +145,10 @@ def _make_synthetic_movie(
         cmd.extend(["-color_range", "pc", "-pix_fmt", "yuvj420p"])
     else:
         cmd.extend(["-pix_fmt", "yuv420p"])
-    cmd.extend(["-c:a", "aac", "-shortest", str(path)])
+    cmd.extend(["-c:a", "aac", "-shortest", str(target)])
     subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+    _CLIPS_MEDIA_CACHE[key] = target
+    shutil.copy2(target, path)
     return path
 
 

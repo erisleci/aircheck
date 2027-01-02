@@ -3,7 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
+    paths: &paths
+      - "src/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -11,24 +23,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install FFmpeg (with Chromaprint)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
-
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
 
-      - name: Set up Python
-        run: uv python install 3.13
+      - name: Install FFmpeg (with Chromaprint) and dependencies
+        run: |
+          set -eu
+          (
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+              ffmpeg fonts-dejavu-core
+          ) > /tmp/apt.log 2>&1 &
+          apt_pid=$!
 
-      - name: Install dependencies
-        run: uv sync --frozen
+          uv python install 3.13
+          uv sync --frozen
+
+          if ! wait "$apt_pid"; then
+            cat /tmp/apt.log
+            exit 1
+          fi
 
       - name: Lint
-        run: uv run ruff check src tests
+        run: uv run --no-sync ruff check src tests
 
       - name: Test
-        run: uv run pytest
+        run: uv run --no-sync pytest -n auto --dist loadfile -q --durations=15

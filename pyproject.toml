@@ -35,6 +35,7 @@ Issues = "https://github.com/erisleci/aircheck/issues"
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "pytest-xdist>=3.6",
     "ruff>=0.6",
 ]
 

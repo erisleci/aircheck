@@ -1,4 +1,8 @@
+import atexit
+import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,17 +13,28 @@ from aircheck.services import job_handlers
 
 T0 = 1_794_174_600  # rec_start
 
+_MKV_CACHE_TMP = tempfile.TemporaryDirectory(prefix="aircheck-test-trim-")
+atexit.register(_MKV_CACHE_TMP.cleanup)
+_MKV_CACHE: dict[int, Path] = {}
+
 
 def make_mkv(path, seconds=240):
+    """Build (once per duration) and copy a test MKV. Keep libx264's default preset:
+    test_cut_ending_at_a_hole_in_the_file relies on B-frames to exercise the retry path."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-         "-f", "lavfi", "-i", f"testsrc=size=160x90:rate=10:duration={seconds}",
-         "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
-         "-c:v", "libx264", "-g", "10", "-c:a", "aac",
-         "-metadata:s:a:0", "language=alb", str(path)],
-        check=True,
-    )  # fmt: skip
+    cached = _MKV_CACHE.get(seconds)
+    if cached is None:
+        cached = Path(_MKV_CACHE_TMP.name) / f"sample_{seconds}.mkv"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", f"testsrc=size=160x90:rate=10:duration={seconds}",
+             "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+             "-c:v", "libx264", "-g", "10", "-c:a", "aac",
+             "-metadata:s:a:0", "language=alb", str(cached)],
+            check=True,
+        )  # fmt: skip
+        _MKV_CACHE[seconds] = cached
+    shutil.copy2(cached, path)
     return path
 
 

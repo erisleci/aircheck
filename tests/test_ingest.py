@@ -1,5 +1,8 @@
+import atexit
 import json
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -12,17 +15,27 @@ from aircheck.matcher import Matcher
 from aircheck.media import ProbeError
 from tests.test_matcher import FakeTmdb
 
+_CLIP_CACHE_TMP = tempfile.TemporaryDirectory(prefix="aircheck-test-ingest-")
+atexit.register(_CLIP_CACHE_TMP.cleanup)
+_CLIP_CACHE: dict[tuple[str, float, str, bool, bool], Path] = {}
+
 
 def make_clip(path: Path, *, seconds=4, size="320x240", black=False, audio=True) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    src = f"color=c=black:s={size}:d={seconds}" if black else f"testsrc2=s={size}:d={seconds}"
-    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", src]
-    if audio:
-        cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}"]
-    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-g", "5", "-pix_fmt", "yuv420p"]
-    if audio:
-        cmd += ["-c:a", "aac", "-shortest"]
-    subprocess.run([*cmd, str(path)], check=True)
+    key = (path.suffix.lower(), seconds, size, black, audio)
+    cached = _CLIP_CACHE.get(key)
+    if cached is None:
+        cached = Path(_CLIP_CACHE_TMP.name) / f"clip_{len(_CLIP_CACHE)}{path.suffix}"
+        src = f"color=c=black:s={size}:d={seconds}" if black else f"testsrc2=s={size}:d={seconds}"
+        cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", src]
+        if audio:
+            cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}"]
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-g", "5", "-pix_fmt", "yuv420p"]
+        if audio:
+            cmd += ["-c:a", "aac", "-shortest"]
+        subprocess.run([*cmd, str(cached)], check=True)
+        _CLIP_CACHE[key] = cached
+    shutil.copy2(cached, path)
     return path
 
 
